@@ -10,11 +10,15 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,6 +31,37 @@ var udpConn *net.UDPConn
 var currentPrivateKey *ecdsa.PrivateKey
 var currentName string
 
+// Base de données en mémoire pour le Merkle Tree : Hash (string) -> Data (bytes)
+var database = make(map[string][]byte)
+var dbMutex sync.RWMutex
+var rootHash []byte
+
+// Gestion des requêtes sortantes (pour le téléchargement)
+type responsePacket struct {
+	msgType uint8
+	data    []byte
+}
+
+var pendingRequests = make(map[uint32]chan responsePacket)
+var pendingMutex sync.Mutex
+
+// Mode debug
+var debugMode = false
+
+// Gestion du rafraîchissement automatique (Keep-Alive)
+var keepAliveStop chan struct{}
+var keepAliveMutex sync.Mutex
+
+// --- CONGESTION CONTROL (Extension) ---
+type CongestionControl struct {
+	mu       sync.Mutex
+	cwnd     float64 // Fenêtre de congestion
+	ssthresh float64 // Seuil Slow Start
+}
+
+var ccMap = make(map[string]*CongestionControl)
+var ccMutex sync.Mutex
+
 func main() {
 	reader := bufio.NewReader(os.Stdin)
 
@@ -34,6 +69,12 @@ func main() {
 	fmt.Println("Commandes disponibles :")
 	fmt.Println("  peers           : Lister les pairs connus du serveur")
 	fmt.Println("  register <nom>  : S'enregistrer (envoie la clé publique)")
+	fmt.Println("  share <dossier> : Indexer et partager un dossier local")
+	fmt.Println("  download <nom> [remote] <dest> : Télécharger un fichier ou dossier")
+	fmt.Println("  list            : Afficher les fichiers indexés localement")
+	fmt.Println("  ls <nom>        : Lister les fichiers d'un pair distant")
+	fmt.Println("  debug           : Activer/Désactiver le mode debug")
+	fmt.Println("  help            : Afficher cette aide")
 	fmt.Println("  exit            : Quitter")
 
 	// Démarrer l'écoute UDP sur un port aléatoire
@@ -99,7 +140,7 @@ func main() {
 			name := parts[1]
 
 			// 1. Générer la paire de clés ECDSA
-			privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			privateKey, err := generatePrivateKey()
 			if err != nil {
 				fmt.Printf("Erreur de génération de clé : %v\n", err)
 				continue
@@ -107,9 +148,7 @@ func main() {
 
 			// 2. Extraire et formater la clé publique en 64 octets
 			publicKey := privateKey.Public().(*ecdsa.PublicKey)
-			formattedKey := make([]byte, 64)
-			publicKey.X.FillBytes(formattedKey[:32])
-			publicKey.Y.FillBytes(formattedKey[32:])
+			formattedKey := encodePublicKey(publicKey)
 
 			// 3. S'enregistrer auprès du serveur
 			err = registerKey(name, formattedKey)
@@ -137,7 +176,104 @@ func main() {
 					fmt.Printf("SUCCÈS ! Le serveur vous voit avec l'adresse : %v\n", addrs)
 					fmt.Println("    (Si cette IP est différente de votre IP locale, le NAT traversal fonctionne).")
 				}
+
+				// 6. Lancer le rafraîchissement automatique (Keep-Alive)
+				keepAliveMutex.Lock()
+				if keepAliveStop != nil {
+					close(keepAliveStop) // Arrêter l'ancien ticker si on se ré-enregistre
+				}
+				keepAliveStop = make(chan struct{})
+
+				go func(name string, key []byte, priv *ecdsa.PrivateKey, stop <-chan struct{}) {
+					ticker := time.NewTicker(25 * time.Minute) // Rafraîchir avant l'expiration de 30min
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ticker.C:
+							logDebug("[Auto-Refresh] Rafraîchissement de l'enregistrement pour %s...\n", name)
+							registerKey(name, key)        // HTTP PUT
+							sendHelloToServer(name, priv) // UDP Hello
+						case <-stop:
+							return
+						}
+					}
+				}(name, formattedKey, privateKey, keepAliveStop)
+				keepAliveMutex.Unlock()
 			}
+		case "share":
+			if len(parts) < 2 {
+				fmt.Println("Usage: share <chemin_dossier>")
+				continue
+			}
+			path := parts[1]
+			fmt.Printf("Indexation de '%s' en cours...\n", path)
+			hash, err := indexDirectory(path)
+			if err != nil {
+				fmt.Printf("Erreur d'indexation : %v\n", err)
+			} else {
+				rootHash = hash
+				fmt.Printf("Succès ! Dossier partagé.\nRoot Hash : %x\n", rootHash)
+			}
+		case "download":
+			if len(parts) < 3 {
+				fmt.Println("Usage: download <nom_pair> [chemin_distant] <destination>")
+				continue
+			}
+			peerName := parts[1]
+			var remotePath, localDest string
+
+			if len(parts) == 3 {
+				// Téléchargement complet : download <peer> <dest>
+				localDest = parts[2]
+				fmt.Printf("Téléchargement complet de %s vers %s...\n", peerName, localDest)
+				err = startDownload(peerName, "", localDest)
+			} else {
+				// Téléchargement partiel : download <peer> <remote> <dest>
+				remotePath = parts[2]
+				localDest = parts[3]
+				fmt.Printf("Téléchargement de '%s' depuis %s vers %s...\n", remotePath, peerName, localDest)
+				err = startDownload(peerName, remotePath, localDest)
+			}
+
+			if err != nil {
+				fmt.Printf("Erreur de téléchargement : %v\n", err)
+			}
+		case "list":
+			if rootHash == nil {
+				fmt.Println("Aucun dossier partagé. Utilisez 'share <dossier>' d'abord.")
+				continue
+			}
+			fmt.Println("Contenu du dossier partagé :")
+			printMerkleTree(rootHash, "")
+		case "ls":
+			if len(parts) < 2 {
+				fmt.Println("Usage: ls <nom_pair>")
+				continue
+			}
+			peerName := parts[1]
+			fmt.Printf("Récupération de la liste des fichiers de %s...\n", peerName)
+			err := listRemoteFiles(peerName)
+			if err != nil {
+				fmt.Printf("Erreur : %v\n", err)
+			}
+		case "debug":
+			debugMode = !debugMode
+			if debugMode {
+				fmt.Println("Mode debug ACTIVÉ.")
+			} else {
+				fmt.Println("Mode debug DÉSACTIVÉ.")
+			}
+		case "help":
+			fmt.Println("Commandes disponibles :")
+			fmt.Println("  peers           : Lister les pairs connus du serveur")
+			fmt.Println("  register <nom>  : S'enregistrer (envoie la clé publique)")
+			fmt.Println("  share <dossier> : Indexer et partager un dossier local")
+			fmt.Println("  download <nom> [remote] <dest> : Télécharger un fichier ou dossier")
+			fmt.Println("  list            : Afficher les fichiers indexés localement")
+			fmt.Println("  ls <nom>        : Lister les fichiers d'un pair distant")
+			fmt.Println("  debug           : Activer/Désactiver le mode debug")
+			fmt.Println("  help            : Afficher cette aide")
+			fmt.Println("  exit            : Quitter")
 		case "exit", "quit":
 			return
 		default:
@@ -147,6 +283,13 @@ func main() {
 }
 
 // --- FONCTIONS AUXILIAIRES ---
+
+// logDebug affiche un message seulement si le mode debug est activé
+func logDebug(format string, v ...interface{}) {
+	if debugMode {
+		fmt.Printf(format, v...)
+	}
+}
 
 // registerKey envoie la requête PUT pour enregistrer la clé publique
 func registerKey(name string, key []byte) error {
@@ -169,6 +312,269 @@ func registerKey(name string, key []byte) error {
 		return fmt.Errorf("statut inattendu du serveur : %s", resp.Status)
 	}
 	return nil
+}
+
+// downloadBigNodeParallel télécharge les enfants d'un nœud Big en parallèle (Sliding Window + Congestion Control)
+func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) error {
+	cc := getCC(addr.String())
+
+	// Découpage des hashs enfants
+	var childHashes [][]byte
+	for i := 0; i < len(content); i += 32 {
+		childHashes = append(childHashes, content[i:i+32])
+	}
+
+	total := len(childHashes)
+	type result struct {
+		idx  int
+		data []byte
+		err  error
+	}
+	resCh := make(chan result, total)
+
+	// Gestion de la fenêtre glissante
+	inflight := 0
+	nextToSend := 0
+
+	cond := sync.NewCond(&sync.Mutex{})
+
+	// Goroutine "Sender"
+	go func() {
+		for nextToSend < total {
+			cond.L.Lock()
+
+			cc.mu.Lock()
+			winSize := int(cc.cwnd)
+			cc.mu.Unlock()
+			if winSize < 1 {
+				winSize = 1
+			}
+
+			for inflight >= winSize {
+				cond.Wait()
+				cc.mu.Lock()
+				winSize = int(cc.cwnd)
+				cc.mu.Unlock()
+				if winSize < 1 {
+					winSize = 1
+				}
+			}
+
+			inflight++
+			idx := nextToSend
+			hash := childHashes[idx]
+			nextToSend++
+			cond.L.Unlock()
+
+			go func(i int, h []byte) {
+				// Téléchargement (Chunk ou structure Big)
+				data, err := requestData(addr, 3, h, false)
+
+				cc.mu.Lock()
+				if err == nil {
+					// ACK : Additive Increase / Slow Start
+					if cc.cwnd < cc.ssthresh {
+						cc.cwnd += 1.0
+					} else {
+						cc.cwnd += 1.0 / cc.cwnd
+					}
+				} else {
+					// Timeout : Multiplicative Decrease
+					cc.ssthresh = math.Max(cc.cwnd/2.0, 1.0)
+					cc.cwnd = 1.0
+				}
+				cc.mu.Unlock()
+
+				cond.L.Lock()
+				inflight--
+				cond.Signal()
+				cond.L.Unlock()
+
+				resCh <- result{idx: i, data: data, err: err}
+			}(idx, hash)
+		}
+	}()
+
+	// Boucle "Receiver" (Thread principal) : Réordonnancement et écriture
+	buffer := make(map[int][]byte)
+	nextToProcess := 0
+
+	for nextToProcess < total {
+		res := <-resCh
+		if res.err != nil {
+			return res.err // Arrêt brutal en cas d'erreur (simplification)
+		}
+		buffer[res.idx] = res.data
+
+		// Traiter tout ce qui est consécutif et prêt
+		for {
+			data, ok := buffer[nextToProcess]
+			if !ok {
+				break
+			}
+			delete(buffer, nextToProcess)
+
+			// Analyse du type pour écriture
+			if len(data) > 0 {
+				nodeType := data[0]
+				if nodeType == 0 { // Chunk
+					f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+					if err != nil {
+						return err
+					}
+					f.Write(data[1:])
+					f.Close()
+				} else if nodeType == 2 { // Big (Récursif)
+					// Pour un Big imbriqué, on doit relancer la logique (séquentielle ici pour l'écriture)
+					if err := downloadBigNodeParallel(addr, data[1:], path); err != nil {
+						return err
+					}
+				}
+			}
+			nextToProcess++
+		}
+	}
+	return nil
+}
+
+// --- LISTING DISTANT (CLIENT) ---
+
+// listRemoteFiles récupère le root hash et lance l'affichage distant
+func listRemoteFiles(peerName string) error {
+	addrs, err := getPeerAddresses(peerName)
+	if err != nil || len(addrs) == 0 {
+		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
+	}
+	targetAddr, err := net.ResolveUDPAddr("udp", addrs[0])
+	if err != nil {
+		return err
+	}
+
+	// Demander le Root Hash
+	if err := performHandshake(targetAddr); err != nil {
+		return err
+	}
+
+	// Demander le Root Hash
+	rootHash, err := requestData(targetAddr, 2, nil, false)
+	if err != nil {
+		return fmt.Errorf("échec RootRequest: %v", err)
+	}
+	if len(rootHash) != 32 {
+		return fmt.Errorf("RootHash invalide")
+	}
+
+	fmt.Printf("Root Hash: %x\n", rootHash)
+	return fetchAndPrintMerkleTree(targetAddr, rootHash, "")
+}
+
+// fetchAndPrintMerkleTree télécharge un nœud et l'affiche (récursif)
+func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) error {
+	data, err := requestData(addr, 3, hash, false)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+
+	nodeType := data[0]
+	content := data[1:]
+
+	switch nodeType {
+	case 0: // Chunk
+		fmt.Printf("%s[Fichier (Chunk)]\n", indent)
+	case 1: // Directory
+		if len(content) == 0 {
+			fmt.Printf("%s(Dossier vide)\n", indent)
+			return nil
+		}
+		entrySize := 64
+		for i := 0; i < len(content); i += entrySize {
+			if i+entrySize > len(content) {
+				break
+			}
+			nameBytes := content[i : i+32]
+			childHash := content[i+32 : i+64]
+			name := string(bytes.TrimRight(nameBytes, "\x00"))
+
+			fmt.Printf("%s- %s", indent, name)
+
+			// On doit récupérer l'enfant pour savoir si c'est un dossier (Type 1 ou 3)
+			childData, err := requestData(addr, 3, childHash, false)
+			if err == nil && len(childData) > 0 && (childData[0] == 1 || childData[0] == 3) {
+				fmt.Println("/")
+				// Appel récursif (note: on re-télécharge ici pour simplifier la logique, optimisation possible)
+				if err := fetchAndPrintMerkleTree(addr, childHash, indent+"  "); err != nil {
+					fmt.Printf("%s  [Erreur lecture sous-dossier: %v]\n", indent, err)
+				}
+			} else {
+				fmt.Println("")
+			}
+		}
+	case 2: // Big
+		fmt.Printf("%s[Fichier (Big)]\n", indent)
+	case 3: // BigDirectory
+		for i := 0; i < len(content); i += 32 {
+			if i+32 > len(content) {
+				break
+			}
+			if err := fetchAndPrintMerkleTree(addr, content[i:i+32], indent); err != nil {
+				fmt.Printf("%s[Erreur lecture partie dossier: %v]\n", indent, err)
+			}
+		}
+	default:
+		fmt.Printf("%s[Type inconnu: %d]\n", indent, nodeType)
+	}
+	return nil
+}
+
+// printMerkleTree affiche récursivement la structure du dossier partagé
+func printMerkleTree(hash []byte, indent string) {
+	dbMutex.RLock()
+	data, exists := database[string(hash)]
+	dbMutex.RUnlock()
+
+	if !exists || len(data) == 0 {
+		return
+	}
+
+	nodeType := data[0]
+	content := data[1:]
+
+	switch nodeType {
+	case 1: // Directory
+		entrySize := 64
+		for i := 0; i < len(content); i += entrySize {
+			if i+entrySize > len(content) {
+				break
+			}
+			nameBytes := content[i : i+32]
+			childHash := content[i+32 : i+64]
+			name := string(bytes.TrimRight(nameBytes, "\x00"))
+
+			fmt.Printf("%s- %s", indent, name)
+
+			// Vérifier si l'enfant est un dossier pour l'affichage
+			dbMutex.RLock()
+			childData, childExists := database[string(childHash)]
+			dbMutex.RUnlock()
+
+			if childExists && len(childData) > 0 && (childData[0] == 1 || childData[0] == 3) {
+				fmt.Println("/")
+				printMerkleTree(childHash, indent+"  ")
+			} else {
+				fmt.Println("")
+			}
+		}
+	case 3: // BigDirectory
+		for i := 0; i < len(content); i += 32 {
+			if i+32 > len(content) {
+				break
+			}
+			printMerkleTree(content[i:i+32], indent)
+		}
+	}
 }
 
 // getPeerList envoie une requête GET pour obtenir les noms des pairs [cite: 35]
@@ -251,7 +657,11 @@ func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
 		return
 	}
 
-	packet := makeHelloPacket(1, name, key) // Type 1 = Hello
+	// Générer un ID aléatoire
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+	packet := makeHelloPacket(1, name, key, id) // Type 1 = Hello
 	_, err = udpConn.WriteToUDP(packet, serverAddr)
 	if err != nil {
 		fmt.Printf("Erreur envoi Hello UDP: %v\n", err)
@@ -269,88 +679,730 @@ func handleUDP() {
 			fmt.Printf("Erreur lecture UDP: %v\n", err)
 			continue
 		}
-		fmt.Printf("[DEBUG] Reçu %d octets de %s\n", n, addr)
+		logDebug("[DEBUG] Reçu %d octets de %s\n", n, addr)
+		logDebug("[DEBUG] Hex: %x\n", buf[:n])
 
-		// Analyse minimale du header (6 octets)
-		// Id (4) | Type (1) | Length (1)
-		if n < 6 {
-			fmt.Println("[DEBUG] Paquet ignoré (trop court)")
+		// Analyse minimale du header (7 octets)
+		// Id (4) | Type (1) | Length (2)
+		if n < 7 {
+			logDebug("[DEBUG] Paquet ignoré (trop court)\n")
 			continue
 		}
 		msgType := buf[4]
-		// msgLen := buf[5]
+		msgLen := binary.BigEndian.Uint16(buf[5:7])
 		id := binary.BigEndian.Uint32(buf[0:4])
-		fmt.Printf("[DEBUG] Header analysé : ID=%d, Type=%d\n", id, msgType)
+		logDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
+
+		// --- GESTION DES RÉPONSES (Pour le téléchargement) ---
+		// Si le type est > 128, c'est une réponse (RootReply=131, Datum=132, NoDatum=133)
+		if msgType >= 128 {
+			pendingMutex.Lock()
+			ch, exists := pendingRequests[id]
+			pendingMutex.Unlock()
+
+			if exists {
+				// On copie les données pour les envoyer au channel en attente
+				data := make([]byte, msgLen)
+				if int(7+msgLen) > n {
+					logDebug("[DEBUG] paquet réponse tronqué: n=%d msgLen=%d\n", n, msgLen)
+					continue
+				}
+				copy(data, buf[7:7+msgLen])
+				// Envoi non-bloquant (au cas où)
+				select {
+				case ch <- responsePacket{msgType, data}:
+				default:
+				}
+				continue
+			}
+		}
+
+		// --- GESTION DES REQUÊTES P2P (Minimal Solution) ---
+
+		// Ping = 0 -> Ok = 128 (corps vide)
+		if msgType == 0 && msgLen == 0 {
+			sendPacket(addr, 128, id, nil, false)
+			continue
+		}
+
+		// Type 2 : RootRequest (Demande du hash racine)
+		if msgType == 2 {
+			fmt.Printf("[P2P] Reçu RootRequest de %s\n", addr)
+			if rootHash != nil {
+				// Réponse : RootReply (131), Signé, Body = RootHash (32 bytes)
+				sendPacket(addr, 131, id, rootHash, true)
+			}
+			continue
+		}
+
+		// Type 3 : DatumRequest (Demande d'un bloc de données)
+		if msgType == 3 {
+			if msgLen != 32 {
+				continue
+			}
+			requestedHash := buf[7 : 7+32]
+			dbMutex.RLock()
+			data, exists := database[string(requestedHash)]
+			dbMutex.RUnlock()
+
+			if exists {
+				// Réponse : Datum (132), NON signé, Body = Hash(32) || Value(...)
+				datumBody := make([]byte, 32+len(data))
+				copy(datumBody[:32], requestedHash)
+				copy(datumBody[32:], data)
+				sendPacket(addr, 132, id, datumBody, false)
+
+			} else {
+				// Réponse : NoDatum (133), Signé, Body = Hash demandé
+				sendPacket(addr, 133, id, requestedHash, true)
+			}
+			continue
+		}
+
+		// Type 5 : NatTraversalRequest2
+		if msgType == 5 {
+			// Répondre Ok (128) à l'émetteur (S)
+			sendPacket(addr, 128, id, nil, false)
+
+			// Le corps contient l'adresse du pair A (celui qui veut nous contacter)
+			// IPv4 (6 bytes) ou IPv6 (18 bytes)
+			if msgLen == 6 || msgLen == 18 {
+				ipLen := msgLen - 2
+				peerIP := buf[7 : 7+ipLen]
+				peerPort := binary.BigEndian.Uint16(buf[7+ipLen : 7+msgLen])
+				targetAddr := &net.UDPAddr{IP: peerIP, Port: int(peerPort)}
+
+				logDebug("[NAT] Reçu NatTraversalRequest2. Envoi Ping à %s\n", targetAddr)
+
+				// Envoi Ping (Type 0) pour ouvrir le NAT
+				randBuf := make([]byte, 4)
+				rand.Read(randBuf)
+				pingId := binary.BigEndian.Uint32(randBuf)
+				sendPacket(targetAddr, 0, pingId, nil, false)
+			}
+			continue
+		}
+
+		// Gestion des erreurs renvoyées par le serveur (Type 129)
+		if msgType == 129 {
+			var errMsg string
+			// Header de 7 octets standard
+			// Le corps commence à l'offset 7
+			if n >= 7+int(msgLen) {
+				errMsg = string(buf[7 : 7+int(msgLen)])
+			} else {
+				errMsg = fmt.Sprintf("[Erreur de taille] %s", string(buf[7:n]))
+			}
+			fmt.Printf("/!\\ ERREUR REÇUE DU SERVEUR : %s\n", errMsg)
+		}
 
 		// Si on reçoit un Hello (Type 1), on doit répondre HelloReply (Type 130)
 		// C'est l'étape de vérification du serveur
 		if msgType == 1 {
-			fmt.Println("[DEBUG] Type HELLO détecté. Tentative de réponse...")
-			// Note: Dans une vraie implémentation, on vérifierait la signature du serveur ici.
-			// Pour l'instant, on répond simplement pour valider notre adresse.
-			if currentPrivateKey != nil && currentName != "" {
-				reply := makeHelloPacket(130, currentName, currentPrivateKey) // Type 130 = HelloReply
-				// On reprend le même ID que la requête
-				binary.BigEndian.PutUint32(reply[0:4], id)
+			logDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")
 
-				_, err := udpConn.WriteToUDP(reply, addr)
-				if err != nil {
-					fmt.Printf("Erreur envoi HelloReply: %v\n", err)
-				} else {
-					fmt.Printf("Répondu HelloReply au serveur (%s)\n", addr)
-				}
-			} else {
-				fmt.Println("[DEBUG] Impossible de répondre : clé privée ou nom manquant.")
+			// Vérification de la signature (Section 4.3)
+			// Header(7) + Body(Length) + Signature(64)
+			if n < int(7+msgLen+64) {
+				logDebug("[DEBUG] Hello ignoré : trop court pour contenir la signature\n")
+				continue
 			}
+
+			// Extraction du nom (Body = Extensions(4) + Name)
+			if msgLen <= 4 {
+				continue
+			}
+			nameBytes := buf[11 : 7+msgLen]
+			senderName := string(nameBytes)
+
+			signature := buf[7+msgLen : 7+msgLen+64]
+			dataToVerify := buf[:7+msgLen]
+
+			// Vérification asynchrone
+			go func(name string, data, sig []byte, msgId uint32, remote *net.UDPAddr) {
+				// On tente de récupérer la clé.
+				keyBytes, err := getPeerKey(name)
+				if err == nil {
+					pubKey := decodePublicKey(keyBytes)
+					if pubKey != nil && !verifySignature(data, sig, pubKey) {
+						logDebug("[DEBUG] Signature Hello INVALIDE pour %s. Paquet ignoré.\n", name)
+						return
+					}
+				}
+
+				// Si signature OK (ou clé introuvable, on répond quand même pour le serveur), on répond
+				if currentPrivateKey != nil && currentName != "" {
+					reply := makeHelloPacket(130, currentName, currentPrivateKey, msgId)
+					udpConn.WriteToUDP(reply, remote)
+					logDebug("[DEBUG] HelloReply envoyé à %s\n", remote)
+				}
+			}(senderName, append([]byte(nil), dataToVerify...), append([]byte(nil), signature...), id, addr)
 		}
 	}
 }
 
 // makeHelloPacket construit un paquet Hello ou HelloReply signé
-func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey) []byte {
+func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint32) []byte {
 	// Structure:
-	// Header: Id (4), Type (1), Length (1)
+	// Header: Id (4), Type (1), Length (2) -> 7 octets sur le réseau
 	// Body: Extensions (4), Name (len(name))
 	// Signature: (64)
 
 	nameBytes := []byte(name)
 	bodyLen := 4 + len(nameBytes) // Extensions (4 octets) + Nom
-	totalLen := 6 + bodyLen + 64  // Header(6) + Body + Signature(64)
+	totalLen := 7 + bodyLen + 64  // Header(7) + Body + Signature(64)
 
 	buf := make([]byte, totalLen)
 
 	// 1. Header
-	// Id (aléatoire pour l'envoi initial)
-	randId := make([]byte, 4)
-	rand.Read(randId)
-	copy(buf[0:4], randId)
+	binary.BigEndian.PutUint32(buf[0:4], id)
 
 	buf[4] = msgType
-	buf[5] = uint8(bodyLen)
+	binary.BigEndian.PutUint16(buf[5:7], uint16(bodyLen))
 
 	// 2. Body
-	// Extensions (32 bits, tout à 0 pour l'instant)
-	binary.BigEndian.PutUint32(buf[6:10], 0)
+	// Extensions (32 bits) commence à l'offset 7 sur le réseau
+	binary.BigEndian.PutUint32(buf[7:11], 0)
 	// Name
-	copy(buf[10:], nameBytes)
+	copy(buf[11:], nameBytes)
 
 	// 3. Signature
-	// La signature couvre le header et le body (bytes 0 à 6+bodyLen)
-	dataToSign := buf[:6+bodyLen]
-	r, s, err := signData(dataToSign, key)
-	if err == nil {
-		sigOffset := 6 + bodyLen
-		r.FillBytes(buf[sigOffset : sigOffset+32])
-		s.FillBytes(buf[sigOffset+32 : sigOffset+64])
-	} else {
-		fmt.Printf("Erreur signature: %v\n", err)
-	}
+	dataToSign := buf[:7+bodyLen]
 
+	signature, err := signMessage(dataToSign, key)
+	if err != nil {
+		fmt.Printf("Erreur signature: %v\n", err)
+		return buf
+	}
+	copy(buf[7+bodyLen:], signature)
 	return buf
 }
 
-// signData calcule la signature ECDSA (r, s)
-func signData(data []byte, key *ecdsa.PrivateKey) (*big.Int, *big.Int, error) {
-	hash := sha256.Sum256(data)
-	return ecdsa.Sign(rand.Reader, key, hash[:])
+// sendPacket est une fonction générique pour envoyer des paquets P2P
+func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign bool) {
+	bodyLen := len(body)
+	totalLen := 7 + bodyLen
+	if sign {
+		totalLen += 64
+	}
+
+	buf := make([]byte, totalLen)
+
+	// Header
+	binary.BigEndian.PutUint32(buf[0:4], id)
+	buf[4] = msgType
+	binary.BigEndian.PutUint16(buf[5:7], uint16(bodyLen))
+
+	// Body
+	if bodyLen > 0 {
+		copy(buf[7:7+bodyLen], body)
+	}
+
+	// Signature (si requise)
+	if sign {
+		if currentPrivateKey == nil {
+			// Impossible de signer => on n'envoie pas un paquet "signé" invalide
+			logDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
+			return
+		}
+		sig, err := signMessage(buf[:7+bodyLen], currentPrivateKey)
+		if err != nil {
+			logDebug("[DEBUG] sendPacket: erreur signature: %v\n", err)
+			return
+		}
+		copy(buf[7+bodyLen:], sig)
+	}
+
+	_, err := udpConn.WriteToUDP(buf, addr)
+	if err != nil {
+		logDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
+	}
+}
+
+// --- FONCTIONS CRYPTO (Annexe A.1) ---
+
+func generatePrivateKey() (*ecdsa.PrivateKey, error) {
+	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+}
+
+func encodePublicKey(key *ecdsa.PublicKey) []byte {
+	formatted := make([]byte, 64)
+	key.X.FillBytes(formatted[:32])
+	key.Y.FillBytes(formatted[32:])
+	return formatted
+}
+
+func decodePublicKey(data []byte) *ecdsa.PublicKey {
+	if len(data) != 64 {
+		return nil
+	}
+	var x, y big.Int
+	x.SetBytes(data[:32])
+	y.SetBytes(data[32:])
+	return &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     &x,
+		Y:     &y,
+	}
+}
+
+func signMessage(data []byte, key *ecdsa.PrivateKey) ([]byte, error) {
+	hashed := sha256.Sum256(data)
+	r, s, err := ecdsa.Sign(rand.Reader, key, hashed[:])
+	if err != nil {
+		return nil, err
+	}
+	signature := make([]byte, 64)
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+	return signature, nil
+}
+
+func verifySignature(data []byte, signature []byte, key *ecdsa.PublicKey) bool {
+	if len(signature) != 64 {
+		return false
+	}
+	var r, s big.Int
+	r.SetBytes(signature[:32])
+	s.SetBytes(signature[32:])
+	hashed := sha256.Sum256(data)
+	return ecdsa.Verify(key, hashed[:], &r, &s)
+}
+
+// --- MERKLE TREE & INDEXATION ---
+
+// storeNode stocke un bloc de données dans la base globale et retourne son hash
+func storeNode(data []byte) []byte {
+	h := sha256.Sum256(data)
+	hash := h[:]
+
+	dbMutex.Lock()
+	database[string(hash)] = data
+	dbMutex.Unlock()
+
+	return hash
+}
+
+// indexDirectory lance l'indexation récursive
+func indexDirectory(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("le chemin n'est pas un dossier")
+	}
+	return processDirectory(path)
+}
+
+// processDirectory traite un dossier : crée les nœuds Directory (Type 1) et BigDirectory (Type 3)
+func processDirectory(dirPath string) ([]byte, error) {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Structure temporaire pour trier les entrées
+	type entryInfo struct {
+		name string
+		hash []byte
+	}
+	var dirEntries []entryInfo
+
+	for _, entry := range entries {
+		subPath := filepath.Join(dirPath, entry.Name())
+		var h []byte
+		var err error
+
+		if entry.IsDir() {
+			h, err = processDirectory(subPath)
+		} else {
+			h, err = processFile(subPath)
+		}
+		if err != nil {
+			fmt.Printf("Warning: impossible de lire %s: %v\n", subPath, err)
+			continue
+		}
+		dirEntries = append(dirEntries, entryInfo{name: entry.Name(), hash: h})
+	}
+
+	// Tri alphabétique pour garantir le même hash partout
+	sort.Slice(dirEntries, func(i, j int) bool {
+		return dirEntries[i].name < dirEntries[j].name
+	})
+
+	// Création des nœuds Directory (Type 1) - Max 16 entrées par nœud
+	var chunkHashes [][]byte
+	for i := 0; i < len(dirEntries); i += 16 {
+		end := i + 16
+		if end > len(dirEntries) {
+			end = len(dirEntries)
+		}
+
+		// Construction du corps du nœud Directory
+		// Type (1) + N * (32 bytes name + 32 bytes hash)
+		nodeData := new(bytes.Buffer)
+		nodeData.WriteByte(1) // Type 1 = Directory
+
+		for _, e := range dirEntries[i:end] {
+			// Nom sur 32 octets (tronqué ou paddé)
+			nameBytes := make([]byte, 32)
+			copy(nameBytes, []byte(e.name))
+			nodeData.Write(nameBytes)
+			nodeData.Write(e.hash)
+		}
+		chunkHashes = append(chunkHashes, storeNode(nodeData.Bytes()))
+	}
+
+	// Si on a plusieurs nœuds Directory, on les regroupe dans des BigDirectory (Type 3)
+	return buildMerkleTree(chunkHashes, 3)
+}
+
+// processFile traite un fichier : crée les nœuds Chunk (Type 0) et Big (Type 2)
+func processFile(filePath string) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var chunkHashes [][]byte
+	buf := make([]byte, 1024) // Max 1024 bytes par chunk
+
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			// Création nœud Chunk (Type 0)
+			data := make([]byte, 1+n)
+			data[0] = 0 // Type 0 = Chunk
+			copy(data[1:], buf[:n])
+			chunkHashes = append(chunkHashes, storeNode(data))
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Cas fichier vide
+	if len(chunkHashes) == 0 {
+		return storeNode([]byte{0}), nil
+	}
+
+	// Regroupement dans des nœuds Big (Type 2)
+	return buildMerkleTree(chunkHashes, 2)
+}
+
+// buildMerkleTree construit l'arbre récursivement pour Big (type 2) ou BigDirectory (type 3)
+func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
+	if len(hashes) == 1 {
+		return hashes[0], nil
+	}
+
+	var nextLevelHashes [][]byte
+	// Regrouper par 32 (max children pour Big/BigDirectory)
+	for i := 0; i < len(hashes); i += 32 {
+		end := i + 32
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		nodeData := new(bytes.Buffer)
+		nodeData.WriteByte(nodeType) // Type 2 ou 3
+		for _, h := range hashes[i:end] {
+			nodeData.Write(h)
+		}
+		nextLevelHashes = append(nextLevelHashes, storeNode(nodeData.Bytes()))
+	}
+
+	return buildMerkleTree(nextLevelHashes, nodeType)
+}
+
+// --- TÉLÉCHARGEMENT (CLIENT) ---
+
+// startDownload orchestre le téléchargement depuis un pair
+func startDownload(peerName, remotePath, destPath string) error {
+	// 1. Récupérer l'adresse IP du pair
+	addrs, err := getPeerAddresses(peerName)
+	if err != nil || len(addrs) == 0 {
+		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
+	}
+	targetAddr, err := net.ResolveUDPAddr("udp", addrs[0])
+	if err != nil {
+		return err
+	}
+
+	// 2. Handshake (Hello/HelloReply)
+	if err := performHandshake(targetAddr); err != nil {
+		return err
+	}
+
+	// 3. Demander le Root Hash (Type 2)
+	fmt.Println("Demande du Root Hash...")
+	rootHash, err := requestData(targetAddr, 2, nil, false) // 2 = RootRequest
+	if err != nil {
+		return fmt.Errorf("échec RootRequest: %v", err)
+	}
+	if len(rootHash) != 32 {
+		return fmt.Errorf("RootHash invalide reçu (taille %d)", len(rootHash))
+	}
+	fmt.Printf("Root Hash reçu : %x\n", rootHash)
+
+	// 4. Si un chemin spécifique est demandé, on cherche son hash
+	targetHash := rootHash
+	if remotePath != "" && remotePath != "." {
+		var err error
+		targetHash, err = resolveRemoteHash(targetAddr, rootHash, remotePath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Hash trouvé pour '%s' : %x\n", remotePath, targetHash)
+	}
+
+	// 5. Télécharger le nœud ciblé
+	return downloadNode(targetAddr, targetHash, destPath)
+}
+
+// performHandshake effectue l'échange Hello/HelloReply avec un pair
+func performHandshake(addr *net.UDPAddr) error {
+	if currentPrivateKey == nil || currentName == "" {
+		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
+	}
+	fmt.Printf("Handshake avec %s...\n", addr)
+
+	// Body du Hello : Extensions (4 bytes) + Name
+	nameBytes := []byte(currentName)
+	body := make([]byte, 4+len(nameBytes))
+	binary.BigEndian.PutUint32(body[0:4], 0) // Extensions = 0
+	copy(body[4:], nameBytes)
+
+	// Envoi Hello (Type 1) signé
+	_, err := requestData(addr, 1, body, true)
+	return err
+}
+
+// requestData envoie une requête et attend la réponse via channel
+func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]byte, error) {
+	// Créer un ID unique et un channel de réponse
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	ch := make(chan responsePacket, 1)
+	pendingMutex.Lock()
+	pendingRequests[id] = ch
+	pendingMutex.Unlock()
+
+	// Nettoyage après coup
+	defer func() {
+		pendingMutex.Lock()
+		delete(pendingRequests, id)
+		pendingMutex.Unlock()
+	}()
+
+	// Envoyer la requête (RootRequest=2 ou DatumRequest=3)
+	// Note: DatumRequest n'est pas signé, RootRequest non plus (body vide)
+	sendPacket(addr, msgType, id, body, sign)
+
+	// Attendre la réponse avec timeout
+	select {
+	case resp := <-ch:
+		if resp.msgType == 133 { // NoDatum
+			return nil, fmt.Errorf("pair a répondu NoDatum (donnée introuvable)")
+		}
+
+		// Décodage Datum: Body = Hash(32) || Value(...)
+		if msgType == 3 && resp.msgType == 132 {
+			if len(resp.data) < 32 {
+				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.data))
+			}
+
+			gotHash := resp.data[:32]
+			value := resp.data[32:]
+
+			// 1) Le hash dans la réponse doit correspondre au hash demandé
+			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
+				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
+			}
+
+			// 2) Vérifier l'intégrité: sha256(value) doit == hash (exigé par le sujet)
+			sum := sha256.Sum256(value)
+			if !bytes.Equal(sum[:], gotHash) {
+				return nil, fmt.Errorf("Datum invalide: sha256(value) != hash")
+			}
+
+			// 3) On renvoie seulement la Value (c'est ça qui contient le nœud Merkle)
+			return value, nil
+		}
+
+		return resp.data, nil
+	case <-time.After(5 * time.Second):
+		return nil, fmt.Errorf("timeout")
+	}
+}
+
+// downloadNode télécharge un nœud (Datum), analyse son type et agit en conséquence
+func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
+	// Demander le Datum (Type 3)
+	data, err := requestData(addr, 3, hash, false)
+	if err != nil {
+		return err
+	}
+
+	if len(data) == 0 {
+		return fmt.Errorf("donnée vide reçue pour le hash %x", hash)
+	}
+
+	nodeType := data[0]
+	content := data[1:]
+
+	switch nodeType {
+	case 0: // Chunk (Fichier)
+		// Ajouter le contenu au fichier (ou créer le fichier)
+		// Note: Pour simplifier, Chunk écrit directement, mais dans un BigNode c'est concaténé.
+		// Ici on suppose que 'path' est le fichier final.
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = f.Write(content)
+		return err
+
+	case 1: // Directory
+		err := os.MkdirAll(path, 0755)
+		if err != nil {
+			return err
+		}
+		// Le contenu est une suite de (Nom 32o + Hash 32o)
+		entrySize := 64
+		if len(content)%entrySize != 0 {
+			return fmt.Errorf("répertoire corrompu")
+		}
+		for i := 0; i < len(content); i += entrySize {
+			nameBytes := content[i : i+32]
+			childHash := content[i+32 : i+64]
+
+			// Nettoyer le nom (enlever les bytes nuls)
+			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			childPath := filepath.Join(path, name)
+
+			// Récursion
+			if err := downloadNode(addr, childHash, childPath); err != nil {
+				fmt.Printf("Erreur téléchargement %s: %v\n", name, err)
+			}
+		}
+
+	case 2: // Big (Fichier fragmenté)
+		// Contient une liste de hashs (enfants Chunk ou Big)
+		// On doit s'assurer que le fichier est vide/créé avant de commencer
+		// (Dans une implémentation robuste, on gérerait mieux l'ouverture)
+		if len(content)%32 != 0 {
+			return fmt.Errorf("nœud Big corrompu")
+		}
+		return downloadBigNodeParallel(addr, content, path)
+
+	case 3: // BigDirectory
+		// Contient une liste de hashs (enfants Directory ou BigDirectory)
+		if len(content)%32 != 0 {
+			return fmt.Errorf("nœud BigDirectory corrompu")
+		}
+		for i := 0; i < len(content); i += 32 {
+			childHash := content[i : i+32]
+			if err := downloadNode(addr, childHash, path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// resolveRemoteHash parcourt l'arbre distant pour trouver le hash d'un fichier/dossier
+func resolveRemoteHash(addr *net.UDPAddr, rootHash []byte, path string) ([]byte, error) {
+	currentHash := rootHash
+	// Nettoyer le chemin et le découper
+	path = strings.Trim(path, "/")
+	parts := strings.Split(path, "/")
+
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		// Chercher 'part' dans le dossier courant
+		nextHash, found, err := findEntryInDir(addr, currentHash, part)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("élément '%s' introuvable dans le chemin", part)
+		}
+		currentHash = nextHash
+	}
+	return currentHash, nil
+}
+
+// getCC récupère ou crée le contrôleur de congestion pour une adresse donnée
+func getCC(addrStr string) *CongestionControl {
+	ccMutex.Lock()
+	defer ccMutex.Unlock()
+
+	// On utilise l'IP comme clé (simplification)
+	host, _, _ := net.SplitHostPort(addrStr)
+	if cc, ok := ccMap[host]; ok {
+		return cc
+	}
+
+	cc := &CongestionControl{
+		cwnd:     1.0,  // Départ prudent (Slow Start)
+		ssthresh: 64.0, // Seuil initial arbitraire
+	}
+	ccMap[host] = cc
+	return cc
+}
+
+// findEntryInDir cherche un nom dans un nœud Directory ou BigDirectory
+func findEntryInDir(addr *net.UDPAddr, hash []byte, name string) ([]byte, bool, error) {
+	data, err := requestData(addr, 3, hash, false)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) == 0 {
+		return nil, false, nil
+	}
+
+	nodeType := data[0]
+	content := data[1:]
+
+	switch nodeType {
+	case 1: // Directory
+		entrySize := 64
+		for i := 0; i < len(content); i += entrySize {
+			if i+entrySize > len(content) {
+				break
+			}
+			nameBytes := content[i : i+32]
+			childHash := content[i+32 : i+64]
+			entryName := string(bytes.TrimRight(nameBytes, "\x00"))
+			if entryName == name {
+				return childHash, true, nil
+			}
+		}
+	case 3: // BigDirectory
+		for i := 0; i < len(content); i += 32 {
+			if i+32 > len(content) {
+				break
+			}
+			childHash := content[i : i+32]
+			// Récursion pour chercher dans les sous-blocs du répertoire
+			foundHash, found, err := findEntryInDir(addr, childHash, name)
+			if err != nil {
+				return nil, false, err
+			}
+			if found {
+				return foundHash, true, nil
+			}
+		}
+	}
+	return nil, false, nil
 }
