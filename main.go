@@ -95,7 +95,7 @@ func main() {
 
 	// Démarrer l'écoute UDP sur un port aléatoire
 	var err error
-	udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("::"), Port: 0})
+	udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 0})
 	if err != nil {
 		fmt.Printf("Erreur démarrage UDP: %v\n", err)
 		return
@@ -474,7 +474,7 @@ func listRemoteFiles(peerName string) error {
 	var targetAddr *net.UDPAddr
 	var lastErr error
 
-	// Résoudre et trier les adresses pour privilégier IPv6
+	// Résoudre et trier les adresses pour privilégier IPv4
 	var targets []*net.UDPAddr
 	for _, addrStr := range addrs {
 		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
@@ -482,7 +482,7 @@ func listRemoteFiles(peerName string) error {
 		}
 	}
 	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].IP.To4() == nil && targets[j].IP.To4() != nil
+		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
 	})
 
 	for _, resolved := range targets {
@@ -1268,7 +1268,7 @@ func startDownload(peerName, remotePath, destPath string) error {
 	var targetAddr *net.UDPAddr
 	var lastErr error
 
-	// Résoudre et trier les adresses pour privilégier IPv6
+	// Résoudre et trier les adresses pour privilégier IPv4
 	var targets []*net.UDPAddr
 	for _, addrStr := range addrs {
 		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
@@ -1276,7 +1276,7 @@ func startDownload(peerName, remotePath, destPath string) error {
 		}
 	}
 	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].IP.To4() == nil && targets[j].IP.To4() != nil
+		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
 	})
 
 	for _, resolved := range targets {
