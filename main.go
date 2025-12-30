@@ -1951,18 +1951,29 @@ func ensurePeerKeepAlive(addr *net.UDPAddr) {
 // -- keepAlive --
 
 func sendPingToServer() {
-	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
 	if err != nil {
-		logDebug("[KeepAlive] ResolveUDPAddr serveur: %v\n", err)
+		logDebug("[KeepAlive] Erreur parsing adresse serveur: %v\n", err)
 		return
 	}
+	port, _ := strconv.Atoi(portStr)
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		logDebug("[KeepAlive] Erreur résolution DNS serveur: %v\n", err)
+		return
+	}
+
 	randBuf := make([]byte, 4)
 	rand.Read(randBuf)
 	id := binary.BigEndian.Uint32(randBuf)
 
-	// Ping = 0, body vide, non signé
-	sendPacket(serverAddr, 0, id, nil, false)
-	logDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
+	for _, ip := range ips {
+		serverAddr := &net.UDPAddr{IP: ip, Port: port}
+		// Ping = 0, body vide, non signé
+		sendPacket(serverAddr, 0, id, nil, false)
+		logDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
+	}
 }
 
 // parseCommandLine découpe la ligne de commande en respectant les guillemets
