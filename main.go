@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,7 +95,7 @@ func main() {
 
 	// Démarrer l'écoute UDP sur un port aléatoire
 	var err error
-	udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("::"), Port: 0})
 	if err != nil {
 		fmt.Printf("Erreur démarrage UDP: %v\n", err)
 		return
@@ -468,29 +470,31 @@ func listRemoteFiles(peerName string) error {
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
-	targetAddr, err := net.ResolveUDPAddr("udp", addrs[0])
-	if err != nil {
-		return err
-	}
 
-	// Demander le Root Hash
-	if err := performHandshake(targetAddr); err != nil {
-		// Si échec direct (timeout), tenter NAT traversal via serveur puis re-handshake
-		if isTimeoutErr(err) {
-			logDebug("[NAT] Handshake timeout avec %s, tentative NAT traversal via serveur...\n", targetAddr)
-			_ = requestNatTraversalViaServer(targetAddr)
+	var targetAddr *net.UDPAddr
+	var lastErr error
 
-			// Laisser le temps au peer distant de nous pinger et d'ouvrir la translation
-			time.Sleep(800 * time.Millisecond)
-
-			if err2 := performHandshake(targetAddr); err2 == nil {
-				// ok
-			} else {
-				return err2
-			}
-		} else {
-			return err
+	// Résoudre et trier les adresses pour privilégier IPv6
+	var targets []*net.UDPAddr
+	for _, addrStr := range addrs {
+		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
+			targets = append(targets, resolved)
 		}
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].IP.To4() == nil && targets[j].IP.To4() != nil
+	})
+
+	for _, resolved := range targets {
+		fmt.Printf("Tentative de connexion vers %s...\n", resolved)
+		if err := handshakeWithParallelNatTraversal(resolved); err == nil {
+			targetAddr = resolved
+			break
+		}
+		lastErr = err
+	}
+	if targetAddr == nil {
+		return fmt.Errorf("échec de connexion (toutes les adresses ont échoué): %v", lastErr)
 	}
 
 	// Demander le Root Hash
@@ -689,9 +693,17 @@ func getPeerAddresses(name string) ([]string, error) {
 
 // sendHelloToServer envoie un message Hello (Type 1) au serveur
 func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
-	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
 	if err != nil {
-		fmt.Printf("Erreur résolution adresse serveur UDP: %v\n", err)
+		fmt.Printf("Erreur parsing adresse serveur: %v\n", err)
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	// Récupérer toutes les IPs du serveur (IPv4 et IPv6)
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		fmt.Printf("Erreur résolution DNS serveur: %v\n", err)
 		return
 	}
 
@@ -700,11 +712,14 @@ func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
 	rand.Read(randBuf)
 	id := binary.BigEndian.Uint32(randBuf)
 	packet := makeHelloPacket(1, name, key, id) // Type 1 = Hello
-	_, err = udpConn.WriteToUDP(packet, serverAddr)
-	if err != nil {
-		fmt.Printf("Erreur envoi Hello UDP: %v\n", err)
-	} else {
-		fmt.Println("Message Hello UDP envoyé au serveur.")
+
+	for _, ip := range ips {
+		serverAddr := &net.UDPAddr{IP: ip, Port: port}
+		if _, err := udpConn.WriteToUDP(packet, serverAddr); err != nil {
+			logDebug("Echec envoi Hello vers %s: %v\n", serverAddr, err)
+		} else {
+			fmt.Printf("Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
+		}
 	}
 }
 
@@ -995,7 +1010,7 @@ func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint3
 }
 
 // sendPacket est une fonction générique pour envoyer des paquets P2P
-func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign bool) {
+func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign bool) error {
 	bodyLen := len(body)
 	totalLen := 7 + bodyLen
 	if sign {
@@ -1018,19 +1033,21 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 	if sign {
 		if currentPrivateKey == nil {
 			logDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
-			return
+			return fmt.Errorf("signature requise mais pas de clé privée")
 		}
 		sig, err := signMessage(buf[:7+bodyLen], currentPrivateKey) // signature sur header+body [file:1]
 		if err != nil {
 			logDebug("[DEBUG] sendPacket: erreur signature: %v\n", err)
-			return
+			return err
 		}
 		copy(buf[7+bodyLen:], sig)
 	}
 
 	if _, err := udpConn.WriteToUDP(buf, addr); err != nil {
 		logDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
+		return err
 	}
+	return nil
 }
 
 // --- FONCTIONS CRYPTO (Annexe A.1) ---
@@ -1237,51 +1254,53 @@ func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
 
 // startDownload orchestre le téléchargement depuis un pair
 func startDownload(peerName, remotePath, destPath string) error {
-	// 1. Récupérer l'adresse IP du pair
+	// 1) Adresse du pair
 	addrs, err := getPeerAddresses(peerName)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
-	targetAddr, err := net.ResolveUDPAddr("udp", addrs[0])
-	if err != nil {
-		return err
-	}
 
-	// 2. Handshake (Hello/HelloReply)
-	if err := performHandshake(targetAddr); err != nil {
-		// Si échec direct (timeout), tenter NAT traversal via serveur puis re-handshake
-		if isTimeoutErr(err) {
-			logDebug("[NAT] Handshake timeout avec %s, tentative NAT traversal via serveur...\n", targetAddr)
-			_ = requestNatTraversalViaServer(targetAddr)
+	var targetAddr *net.UDPAddr
+	var lastErr error
 
-			// Laisser le temps au peer distant de nous pinger et d'ouvrir la translation
-			time.Sleep(800 * time.Millisecond)
-
-			if err2 := performHandshake(targetAddr); err2 == nil {
-				// ok
-			} else {
-				return err2
-			}
-		} else {
-			return err
+	// Résoudre et trier les adresses pour privilégier IPv6
+	var targets []*net.UDPAddr
+	for _, addrStr := range addrs {
+		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
+			targets = append(targets, resolved)
 		}
 	}
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].IP.To4() == nil && targets[j].IP.To4() != nil
+	})
 
-	// 3. Demander le Root Hash (Type 2)
+	for _, resolved := range targets {
+		fmt.Printf("Tentative de connexion vers %s...\n", resolved)
+		if err := handshakeWithParallelNatTraversal(resolved); err == nil {
+			targetAddr = resolved
+			break
+		}
+		lastErr = err
+	}
+	if targetAddr == nil {
+		return fmt.Errorf("échec de connexion (toutes les adresses ont échoué): %v", lastErr)
+	}
+	k := addrKey(targetAddr)
+
+	// 3) Root hash
 	fmt.Println("Demande du Root Hash...")
-	rootHash, err := requestData(targetAddr, 2, nil, false) // 2 = RootRequest
+	rootHash, err := requestData(targetAddr, 2, nil, false)
 	if err != nil {
 		return fmt.Errorf("échec RootRequest: %v", err)
 	}
 	if len(rootHash) != 32 {
-		return fmt.Errorf("RootHash invalide reçu (taille %d)", len(rootHash))
+		return fmt.Errorf("RootHash invalide reçu (taille=%d)", len(rootHash))
 	}
 	fmt.Printf("Root Hash reçu : %x\n", rootHash)
 
-	// 4. Si un chemin spécifique est demandé, on cherche son hash
+	// 4) Résolution du chemin optionnel
 	targetHash := rootHash
 	if remotePath != "" && remotePath != "." {
-		var err error
 		targetHash, err = resolveRemoteHash(targetAddr, rootHash, remotePath)
 		if err != nil {
 			return err
@@ -1289,30 +1308,37 @@ func startDownload(peerName, remotePath, destPath string) error {
 		fmt.Printf("Hash trouvé pour '%s' : %x\n", remotePath, targetHash)
 	}
 
-	// 5. Télécharger le nœud ciblé
-	return downloadNode(targetAddr, targetHash, destPath)
+	// 5) keepalive UNIQUEMENT pendant le transfert
+	ensurePeerKeepAlive(targetAddr)
+	defer stopPeerKeepAliveByKey(k)
+
+	// 6) Téléchargement
+	if err := downloadNode(targetAddr, targetHash, destPath); err != nil {
+		return err
+	}
+	return nil
 }
 
 // performHandshake effectue l'échange Hello/HelloReply avec un pair
-func performHandshake(addr *net.UDPAddr) error {
-	if currentPrivateKey == nil || currentName == "" {
-		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
-	}
+// func performHandshake(addr *net.UDPAddr) error {
+// 	if currentPrivateKey == nil || currentName == "" {
+// 		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
+// 	}
 
-	fmt.Printf("Handshake avec %s...\n", addr)
+// 	fmt.Printf("Handshake avec %s...\n", addr)
 
-	nameBytes := []byte(currentName)
-	body := make([]byte, 4+len(nameBytes))
-	binary.BigEndian.PutUint32(body[0:4], 0)
-	copy(body[4:], nameBytes)
+// 	nameBytes := []byte(currentName)
+// 	body := make([]byte, 4+len(nameBytes))
+// 	binary.BigEndian.PutUint32(body[0:4], 0)
+// 	copy(body[4:], nameBytes)
 
-	// Hello/HelloReply peut prendre plusieurs secondes (récup clé serveur)
-	_, err := requestDataWithTimeout(addr, 1, body, true, 15*time.Second)
-	if err == nil {
-		ensurePeerKeepAlive(addr)
-	}
-	return err
-}
+// 	// Hello/HelloReply peut prendre plusieurs secondes (récup clé serveur)
+// 	_, err := requestDataWithTimeout(addr, 1, body, true, 15*time.Second)
+// 	if err == nil {
+// 		ensurePeerKeepAlive(addr)
+// 	}
+// 	return err
+// }
 
 // requestData envoie une requête et attend la réponse via channel
 func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]byte, error) {
@@ -1331,7 +1357,9 @@ func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]by
 		pendingMutex.Unlock()
 	}()
 
-	sendPacket(addr, msgType, id, body, sign)
+	if err := sendPacket(addr, msgType, id, body, sign); err != nil {
+		return nil, err
+	}
 
 	select {
 	case resp := <-ch:
@@ -1392,7 +1420,9 @@ func requestDataWithTimeout(addr *net.UDPAddr, msgType uint8, body []byte, sign 
 		pendingMutex.Unlock()
 	}()
 
-	sendPacket(addr, msgType, id, body, sign)
+	if err := sendPacket(addr, msgType, id, body, sign); err != nil {
+		return nil, err
+	}
 
 	select {
 	case resp := <-ch:
@@ -1476,7 +1506,7 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 			childHash := content[i+32 : i+64]
 
 			// Nettoyer le nom (enlever les bytes nuls)
-			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			name := filepath.Base(string(bytes.TrimRight(nameBytes, "\x00"))) // Sécurité: filepath.Base
 			childPath := filepath.Join(path, name)
 
 			// Récursion
@@ -1606,15 +1636,30 @@ func findEntryInDir(addr *net.UDPAddr, hash []byte, name string) ([]byte, bool, 
 
 // --- Nat traversal ---
 
+func addrKey(a *net.UDPAddr) string {
+	if a == nil || a.IP == nil {
+		return ""
+	}
+	return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port))
+}
+
 func rememberPeerNameForAddr(addr *net.UDPAddr, name string) {
+	k := addrKey(addr)
+	if k == "" {
+		return
+	}
 	addrToPeerMutex.Lock()
-	addrToPeerName[addr.String()] = name
+	addrToPeerName[k] = name
 	addrToPeerMutex.Unlock()
 }
 
 func peerNameForAddr(addr *net.UDPAddr) (string, bool) {
+	k := addrKey(addr)
+	if k == "" {
+		return "", false
+	}
 	addrToPeerMutex.RLock()
-	n, ok := addrToPeerName[addr.String()]
+	n, ok := addrToPeerName[k]
 	addrToPeerMutex.RUnlock()
 	return n, ok
 }
@@ -1665,6 +1710,83 @@ func requestNatTraversalViaServer(target *net.UDPAddr) error {
 	// Type 4 doit être signé (sujet), et S répond Ok immédiatement (subproto non fiable)
 	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
 	return err
+}
+
+// performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable.
+func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error {
+	if currentPrivateKey == nil || currentName == "" {
+		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
+	}
+
+	fmt.Printf("Handshake avec %s...\n", addr)
+
+	nameBytes := []byte(currentName)
+	body := make([]byte, 4+len(nameBytes))
+	binary.BigEndian.PutUint32(body[0:4], 0)
+	copy(body[4:], nameBytes)
+
+	_, err := requestDataWithTimeout(addr, 1, body, true, timeout)
+	return err
+}
+
+// natTraversalPump envoie des NatTraversalRequest (type 4 vers le serveur) tant que ctx n'est pas annulé.
+// Le protocole est "unreliable" => retries. [file:1]
+func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+
+	// Un premier envoi immédiat (sinon on attend "every" avant le 1er punch)
+	_ = requestNatTraversalViaServer(targetAddr)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = requestNatTraversalViaServer(targetAddr)
+		}
+	}
+}
+
+// handshakeOption3Clean :
+// - Lance en parallèle un "pump" NAT traversal (punch périodique)
+// - Tente plusieurs handshakes directs courts
+// - Stoppe automatiquement le pump dès succès (cancel)
+func handshakeWithParallelNatTraversal(targetAddr *net.UDPAddr) error {
+	// Budget global augmenté pour permettre la résolution de clé par le pair distant (HTTP)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Pump NAT traversal toutes les 1s (un peu plus lent pour ne pas spammer, mais régulier)
+	go natTraversalPump(ctx, targetAddr, 1*time.Second)
+
+	// Tentatives handshake : on utilise des timeouts plus longs car le pair distant
+	// doit contacter le serveur pour avoir notre clé publique avant de répondre HelloReply.
+	timeouts := []time.Duration{5 * time.Second, 10 * time.Second, 10 * time.Second}
+
+	var lastErr error
+	for i, t := range timeouts {
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return lastErr
+			}
+			return fmt.Errorf("handshake timeout (global)")
+		default:
+		}
+
+		fmt.Printf("Tentative handshake %d/%d vers %s (timeout %v)...\n", i+1, len(timeouts), targetAddr, t)
+		if err := performHandshakeWithTimeout(targetAddr, t); err == nil {
+			// Succès: stoppe le pump NAT traversal
+			cancel()
+			return nil
+		} else {
+			lastErr = err
+			logDebug("Echec tentative %d: %v\n", i+1, err)
+		}
+	}
+
+	return fmt.Errorf("toutes les tentatives ont échoué: %v", lastErr)
 }
 
 // Parse
@@ -1780,32 +1902,38 @@ func sendPingToPeer(addr *net.UDPAddr) {
 }
 
 func ensurePeerKeepAlive(addr *net.UDPAddr) {
-	if addr == nil {
+	k := addrKey(addr)
+	if k == "" {
 		return
 	}
-	key := addr.String()
 
 	peerKeepAliveMutex.Lock()
-	if _, ok := peerKeepAlive[key]; ok {
+	// Déjà actif -> rien à faire
+	if _, ok := peerKeepAlive[k]; ok {
 		peerKeepAliveMutex.Unlock()
 		return
 	}
+
 	stop := make(chan struct{})
-	peerKeepAlive[key] = stop
+	peerKeepAlive[k] = stop
 	peerKeepAliveMutex.Unlock()
 
-	go func(a *net.UDPAddr, stopCh <-chan struct{}) {
-		ticker := time.NewTicker(2 * time.Minute) // < 4 min
+	// On capture l'adresse à pinger (copie défensive)
+	a := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+
+	go func(stopCh <-chan struct{}, peer string, target *net.UDPAddr) {
+		ticker := time.NewTicker(2 * time.Minute) // < 4 min (keep NAT mapping)
 		defer ticker.Stop()
+
 		for {
 			select {
 			case <-ticker.C:
-				sendPingToPeer(a)
+				sendPingToPeer(target)
 			case <-stopCh:
 				return
 			}
 		}
-	}(addr, stop)
+	}(stop, k, a)
 }
 
 // -- keepAlive --
@@ -1849,4 +1977,18 @@ func parseCommandLine(input string) []string {
 		args = append(args, current.String())
 	}
 	return args
+}
+
+func stopPeerKeepAliveByKey(k string) {
+	if k == "" {
+		return
+	}
+
+	peerKeepAliveMutex.Lock()
+	ch, ok := peerKeepAlive[k]
+	if ok {
+		delete(peerKeepAlive, k)
+		close(ch)
+	}
+	peerKeepAliveMutex.Unlock()
 }
