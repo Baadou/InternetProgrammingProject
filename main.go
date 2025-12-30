@@ -39,7 +39,14 @@ var rootHash []byte
 // Gestion des requêtes sortantes (pour le téléchargement)
 type responsePacket struct {
 	msgType uint8
-	data    []byte
+	body    []byte
+
+	// Pour les messages qui peuvent être signés (HelloReply, RootReply, NoDatum, etc.)
+	signed     bool
+	signature  []byte // 64 bytes si présent
+	signedData []byte // bytes 0..(7+Length-1) => header+body (ce que la signature couvre)
+
+	from *net.UDPAddr
 }
 
 var pendingRequests = make(map[uint32]chan responsePacket)
@@ -51,6 +58,9 @@ var debugMode = false
 // Gestion du rafraîchissement automatique (Keep-Alive)
 var keepAliveStop chan struct{}
 var keepAliveMutex sync.Mutex
+
+var peerKeepAlive = make(map[string]chan struct{})
+var peerKeepAliveMutex sync.Mutex
 
 // Associe une adresse UDP "ip:port" à un nom de pair appris via Hello (utile pour vérifier signatures type 5)
 var addrToPeerName = make(map[string]string)
@@ -720,27 +730,41 @@ func handleUDP() {
 		id := binary.BigEndian.Uint32(buf[0:4])
 		logDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
 
-		// --- GESTION DES RÉPONSES (Pour le téléchargement) ---
-		// Si le type est > 128, c'est une réponse (RootReply=131, Datum=132, NoDatum=133)
+		// --- GESTION DES RÉPONSES (Pour le téléchargement / handshake) ---
+		// Les réponses sont de type >= 128 (Ok=128, HelloReply=130, RootReply=131, Datum=132, NoDatum=133, Error=129).
 		if msgType >= 128 {
 			pendingMutex.Lock()
 			ch, exists := pendingRequests[id]
 			pendingMutex.Unlock()
 
 			if exists {
-				if int(7+msgLen) > n {
+				if n < int(7+msgLen) {
 					logDebug("[DEBUG] paquet réponse tronqué: n=%d msgLen=%d\n", n, msgLen)
 					continue
 				}
-				data := make([]byte, msgLen)
-				copy(data, buf[7:7+msgLen])
+
+				rp := responsePacket{
+					msgType:    msgType,
+					body:       append([]byte(nil), buf[7:7+msgLen]...),
+					signedData: append([]byte(nil), buf[:7+msgLen]...),
+					from:       addr,
+					signed:     false,
+					signature:  nil,
+				}
+
+				// Signature optionnelle: 64 bytes après le body, les bytes extra sont ignorés.
+				if n >= int(7+msgLen+64) {
+					rp.signed = true
+					rp.signature = append([]byte(nil), buf[7+msgLen:7+msgLen+64]...)
+				}
 
 				select {
-				case ch <- responsePacket{msgType, data}:
+				case ch <- rp:
 				default:
+					// channel plein => on drop
 				}
-				continue
 			}
+			continue
 		}
 
 		// --- GESTION DES REQUÊTES P2P (Minimal Solution) ---
@@ -870,66 +894,62 @@ func handleUDP() {
 		if msgType == 1 {
 			logDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")
 
-			// Un Hello signé doit contenir : header(7) + body(msgLen) + signature(64)
+			// Hello signé doit contenir : header(7) + body(msgLen) + signature(64)
 			if n < int(7+msgLen+64) {
-				logDebug("[DEBUG] Hello ignoré : trop court pour contenir la signature\n")
+				logDebug("[DEBUG] Hello drop: trop court pour contenir la signature\n")
 				continue
 			}
 			if msgLen <= 4 {
-				logDebug("[DEBUG] Hello ignoré : body trop court (pas de Name)\n")
+				logDebug("[DEBUG] Hello drop: body trop court (pas de Name)\n")
 				continue
 			}
 
 			// Body = Extensions(4) + Name(...)
-			nameBytes := make([]byte, int(msgLen-4))
-			copy(nameBytes, buf[11:7+msgLen])
-			senderName := string(bytes.TrimRight(nameBytes, "\x00"))
+			body := buf[7 : 7+msgLen]
+			senderName, err := parseHelloNameFromBody(body)
+			if err != nil || senderName == "" {
+				logDebug("[DEBUG] Hello drop: nom invalide\n")
+				continue
+			}
 
-			// Copie défensive (car buf est réutilisé à chaque ReadFromUDP)
+			// Récupérer clé via serveur et vérifier (obligatoire)
+			keyBytes, err := getPeerKey(senderName)
+			if err != nil {
+				logDebug("[DEBUG] Hello drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				continue
+			}
+			pubKey := decodePublicKey(keyBytes)
+			if pubKey == nil {
+				logDebug("[DEBUG] Hello drop: clé publique invalide (%s)\n", senderName)
+				continue
+			}
+
 			dataToVerify := make([]byte, 7+msgLen)
 			copy(dataToVerify, buf[:7+msgLen])
 
 			signature := make([]byte, 64)
 			copy(signature, buf[7+msgLen:7+msgLen+64])
 
-			remote := addr
-			msgId := id
+			if !verifySignature(dataToVerify, signature, pubKey) {
+				logDebug("[DEBUG] Hello drop: signature invalide (%s)\n", senderName)
+				continue
+			}
 
-			rememberPeerNameForAddr(remote, senderName)
+			// Signature OK => apprendre l'association
+			rememberPeerNameForAddr(addr, senderName)
 
-			go func(name string, data, sig []byte, msgId uint32, remote *net.UDPAddr) {
-				// Politique : si on peut obtenir la clé du pair, on vérifie et on drop si invalide.
-				// Si on ne peut pas obtenir la clé (erreur HTTP, etc.), on répond quand même (utile pour le serveur).
-				sendReply := true
+			// Répondre HelloReply (130) signé
+			if currentPrivateKey == nil || currentName == "" {
+				logDebug("[DEBUG] Impossible de répondre HelloReply: pas enregistré (register).\n")
+				continue
+			}
 
-				keyBytes, err := getPeerKey(name)
-				if err == nil {
-					pubKey := decodePublicKey(keyBytes)
-					if pubKey != nil {
-						if !verifySignature(data, sig, pubKey) {
-							sendReply = false
-						}
-					}
-				}
-
-				if !sendReply {
-					logDebug("[DEBUG] Signature Hello INVALIDE pour %s. Paquet ignoré.\n", name)
-					return
-				}
-
-				if currentPrivateKey == nil || currentName == "" {
-					logDebug("[DEBUG] Impossible de répondre HelloReply : pas enregistré (register).\n")
-					return
-				}
-
-				reply := makeHelloPacket(130, currentName, currentPrivateKey, msgId)
-				if _, err := udpConn.WriteToUDP(reply, remote); err != nil {
-					logDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", remote, err)
-					return
-				}
-				logDebug("[DEBUG] HelloReply envoyé à %s\n", remote)
-			}(senderName, dataToVerify, signature, msgId, remote)
-
+			reply := makeHelloPacket(130, currentName, currentPrivateKey, id)
+			if _, err := udpConn.WriteToUDP(reply, addr); err != nil {
+				logDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", addr, err)
+				continue
+			}
+			logDebug("[DEBUG] HelloReply envoyé à %s\n", addr)
 			continue
 		}
 
@@ -1287,12 +1307,14 @@ func performHandshake(addr *net.UDPAddr) error {
 
 	// Hello/HelloReply peut prendre plusieurs secondes (récup clé serveur)
 	_, err := requestDataWithTimeout(addr, 1, body, true, 15*time.Second)
+	if err == nil {
+		ensurePeerKeepAlive(addr)
+	}
 	return err
 }
 
 // requestData envoie une requête et attend la réponse via channel
 func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]byte, error) {
-	// Créer un ID unique et un channel de réponse
 	randBuf := make([]byte, 4)
 	rand.Read(randBuf)
 	id := binary.BigEndian.Uint32(randBuf)
@@ -1302,49 +1324,52 @@ func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]by
 	pendingRequests[id] = ch
 	pendingMutex.Unlock()
 
-	// Nettoyage après coup
 	defer func() {
 		pendingMutex.Lock()
 		delete(pendingRequests, id)
 		pendingMutex.Unlock()
 	}()
 
-	// Envoyer la requête (RootRequest=2 ou DatumRequest=3)
-	// Note: DatumRequest n'est pas signé, RootRequest non plus (body vide)
 	sendPacket(addr, msgType, id, body, sign)
 
-	// Attendre la réponse avec timeout
 	select {
 	case resp := <-ch:
-		if resp.msgType == 133 { // NoDatum
+		if !expectedReplyOK(msgType, resp.msgType) {
+			return nil, fmt.Errorf("réponse inattendue: reqType=%d respType=%d", msgType, resp.msgType)
+		}
+
+		// Vérif signatures requises (HelloReply/RootReply/NoDatum)
+		if err := verifySignedReplyIfRequired(resp); err != nil {
+			return nil, err
+		}
+
+		if resp.msgType == 129 { // Error
+			return nil, fmt.Errorf("erreur distante: %s", string(resp.body))
+		}
+		if resp.msgType == 133 { // NoDatum (déjà vérifié)
 			return nil, fmt.Errorf("pair a répondu NoDatum (donnée introuvable)")
 		}
 
 		// Décodage Datum: Body = Hash(32) || Value(...)
 		if msgType == 3 && resp.msgType == 132 {
-			if len(resp.data) < 32 {
-				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.data))
+			if len(resp.body) < 32 {
+				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.body))
 			}
+			gotHash := resp.body[:32]
+			value := resp.body[32:]
 
-			gotHash := resp.data[:32]
-			value := resp.data[32:]
-
-			// 1) Le hash dans la réponse doit correspondre au hash demandé
 			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
 				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
 			}
-
-			// 2) Vérifier l'intégrité: sha256(value) doit == hash (exigé par le sujet)
 			sum := sha256.Sum256(value)
 			if !bytes.Equal(sum[:], gotHash) {
 				return nil, fmt.Errorf("Datum invalide: sha256(value) != hash")
 			}
-
-			// 3) On renvoie seulement la Value (c'est ça qui contient le nœud Merkle)
 			return value, nil
 		}
 
-		return resp.data, nil
+		return resp.body, nil
+
 	case <-time.After(5 * time.Second):
 		return nil, fmt.Errorf("timeout")
 	}
@@ -1370,19 +1395,27 @@ func requestDataWithTimeout(addr *net.UDPAddr, msgType uint8, body []byte, sign 
 
 	select {
 	case resp := <-ch:
-		if resp.msgType == 129 { // Error
-			return nil, fmt.Errorf("erreur distante: %s", string(resp.data))
+		if !expectedReplyOK(msgType, resp.msgType) {
+			return nil, fmt.Errorf("réponse inattendue: reqType=%d respType=%d", msgType, resp.msgType)
 		}
-		if resp.msgType == 133 { // NoDatum
+
+		if err := verifySignedReplyIfRequired(resp); err != nil {
+			return nil, err
+		}
+
+		if resp.msgType == 129 {
+			return nil, fmt.Errorf("erreur distante: %s", string(resp.body))
+		}
+		if resp.msgType == 133 {
 			return nil, fmt.Errorf("pair a répondu NoDatum")
 		}
-		// (Votre décodage Datum 132 reste identique ici si msgType==3)
+
 		if msgType == 3 && resp.msgType == 132 {
-			if len(resp.data) < 32 {
-				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.data))
+			if len(resp.body) < 32 {
+				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.body))
 			}
-			gotHash := resp.data[:32]
-			value := resp.data[32:]
+			gotHash := resp.body[:32]
+			value := resp.body[32:]
 			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
 				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
 			}
@@ -1392,7 +1425,9 @@ func requestDataWithTimeout(addr *net.UDPAddr, msgType uint8, body []byte, sign 
 			}
 			return value, nil
 		}
-		return resp.data, nil
+
+		return resp.body, nil
+
 	case <-time.After(timeout):
 		return nil, fmt.Errorf("timeout")
 	}
@@ -1624,6 +1659,147 @@ func requestNatTraversalViaServer(target *net.UDPAddr) error {
 	// Type 4 doit être signé (sujet), et S répond Ok immédiatement (subproto non fiable)
 	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
 	return err
+}
+
+// Parse
+
+func parseHelloNameFromBody(body []byte) (string, error) {
+	if len(body) < 4 {
+		return "", fmt.Errorf("Hello/HelloReply body trop court")
+	}
+	// body = Extensions(4) + Name(...)
+	nameBytes := bytes.TrimRight(body[4:], "\x00")
+	return string(nameBytes), nil
+}
+
+func expectedReplyOK(reqType, respType uint8) bool {
+	switch reqType {
+	case 0: // Ping
+		return respType == 128 || respType == 129
+	case 1: // Hello
+		return respType == 130 || respType == 129
+	case 2: // RootRequest
+		return respType == 131 || respType == 129
+	case 3: // DatumRequest
+		return respType == 132 || respType == 133 || respType == 129
+	case 4: // NatTraversalRequest
+		return respType == 128 || respType == 129
+	default:
+		// permissif
+		return true
+	}
+}
+
+func verifySignedReplyIfRequired(resp responsePacket) error {
+	// Le sujet impose la signature pour HelloReply(130), RootReply(131), NoDatum(133). [project.pdf]
+	switch resp.msgType {
+	case 130: // HelloReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("HelloReply non signé (invalide)")
+		}
+		senderName, err := parseHelloNameFromBody(resp.body)
+		if err != nil {
+			return fmt.Errorf("HelloReply invalide: %v", err)
+		}
+
+		keyBytes, err := getPeerKey(senderName)
+		if err != nil {
+			return fmt.Errorf("HelloReply: impossible de récupérer la clé de %s: %v", senderName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("HelloReply: clé publique invalide pour %s", senderName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("HelloReply: signature invalide (sender=%s)", senderName)
+		}
+
+		// Association apprise: utile pour vérifier RootReply/NoDatum ensuite et pour NAT traversal.
+		rememberPeerNameForAddr(resp.from, senderName)
+		return nil
+
+	case 131: // RootReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("RootReply non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("RootReply: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := getPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("RootReply: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("RootReply: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("RootReply: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+
+	case 133: // NoDatum (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("NoDatum non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("NoDatum: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := getPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("NoDatum: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("NoDatum: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("NoDatum: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+
+	default:
+		// Datum(132) et Ok(128) ne sont pas requis signés
+		return nil
+	}
+}
+
+func sendPingToPeer(addr *net.UDPAddr) {
+	randBuf := make([]byte, 4)
+	_, _ = rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+	sendPacket(addr, 0, id, nil, false)
+}
+
+func ensurePeerKeepAlive(addr *net.UDPAddr) {
+	if addr == nil {
+		return
+	}
+	key := addr.String()
+
+	peerKeepAliveMutex.Lock()
+	if _, ok := peerKeepAlive[key]; ok {
+		peerKeepAliveMutex.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	peerKeepAlive[key] = stop
+	peerKeepAliveMutex.Unlock()
+
+	go func(a *net.UDPAddr, stopCh <-chan struct{}) {
+		ticker := time.NewTicker(2 * time.Minute) // < 4 min
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				sendPingToPeer(a)
+			case <-stopCh:
+				return
+			}
+		}
+	}(addr, stop)
 }
 
 // -- keepAlive --
