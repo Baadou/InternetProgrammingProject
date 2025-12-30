@@ -52,6 +52,10 @@ var debugMode = false
 var keepAliveStop chan struct{}
 var keepAliveMutex sync.Mutex
 
+// Associe une adresse UDP "ip:port" à un nom de pair appris via Hello (utile pour vérifier signatures type 5)
+var addrToPeerName = make(map[string]string)
+var addrToPeerMutex sync.RWMutex
+
 // --- CONGESTION CONTROL (Extension) ---
 type CongestionControl struct {
 	mu       sync.Mutex
@@ -417,14 +421,15 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 			// Analyse du type pour écriture
 			if len(data) > 0 {
 				nodeType := data[0]
-				if nodeType == 0 { // Chunk
+				switch nodeType {
+				case 0: // Chunk
 					f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 					if err != nil {
 						return err
 					}
 					f.Write(data[1:])
 					f.Close()
-				} else if nodeType == 2 { // Big (Récursif)
+				case 2: // Big (Récursif)
 					// Pour un Big imbriqué, on doit relancer la logique (séquentielle ici pour l'écriture)
 					if err := downloadBigNodeParallel(addr, data[1:], path); err != nil {
 						return err
@@ -452,7 +457,22 @@ func listRemoteFiles(peerName string) error {
 
 	// Demander le Root Hash
 	if err := performHandshake(targetAddr); err != nil {
-		return err
+		// Si échec direct (timeout), tenter NAT traversal via serveur puis re-handshake
+		if isTimeoutErr(err) {
+			logDebug("[NAT] Handshake timeout avec %s, tentative NAT traversal via serveur...\n", targetAddr)
+			_ = requestNatTraversalViaServer(targetAddr)
+
+			// Laisser le temps au peer distant de nous pinger et d'ouvrir la translation
+			time.Sleep(800 * time.Millisecond)
+
+			if err2 := performHandshake(targetAddr); err2 == nil {
+				// ok
+			} else {
+				return err2
+			}
+		} else {
+			return err
+		}
 	}
 
 	// Demander le Root Hash
@@ -764,27 +784,63 @@ func handleUDP() {
 			continue
 		}
 
-		// Type 5 : NatTraversalRequest2
+		// Type 5 : NatTraversalRequest2 (doit être signé, sinon DROP)
 		if msgType == 5 {
-			// Répondre Ok (128) à l'émetteur (S)
+			// Vérifier que la signature est présente
+			if n < int(7+msgLen+64) {
+				logDebug("[NAT] NatTraversalRequest2 drop: pas de signature (n=%d msgLen=%d)\n", n, msgLen)
+				continue
+			}
+
+			// Vérifier longueur body = 6 (IPv4) ou 18 (IPv6)
+			if msgLen != 6 && msgLen != 18 {
+				logDebug("[NAT] NatTraversalRequest2 drop: taille body invalide (%d)\n", msgLen)
+				continue
+			}
+
+			// Récupérer le nom du peer émetteur pour vérifier la signature
+			senderName, ok := peerNameForAddr(addr)
+			if !ok {
+				// On ne peut pas vérifier => DROP (conforme "should be dropped if not correctly signed")
+				logDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
+				continue
+			}
+
+			// Copie défensive des bytes à vérifier/signature
+			dataToVerify := make([]byte, 7+msgLen)
+			copy(dataToVerify, buf[:7+msgLen])
+			signature := make([]byte, 64)
+			copy(signature, buf[7+msgLen:7+msgLen+64])
+
+			// Obtenir clé publique du sender et vérifier signature
+			keyBytes, err := getPeerKey(senderName)
+			if err != nil {
+				logDebug("[NAT] NatTraversalRequest2 drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				continue
+			}
+			pubKey := decodePublicKey(keyBytes)
+			if pubKey == nil || !verifySignature(dataToVerify, signature, pubKey) {
+				logDebug("[NAT] NatTraversalRequest2 drop: signature invalide (sender=%s, addr=%s)\n", senderName, addr.String())
+				continue
+			}
+
+			// Signature OK: répondre Ok (128) à l'émetteur S
 			sendPacket(addr, 128, id, nil, false)
 
-			// Le corps contient l'adresse du pair A (celui qui veut nous contacter)
-			// IPv4 (6 bytes) ou IPv6 (18 bytes)
-			if msgLen == 6 || msgLen == 18 {
-				ipLen := msgLen - 2
-				peerIP := buf[7 : 7+ipLen]
-				peerPort := binary.BigEndian.Uint16(buf[7+ipLen : 7+msgLen])
-				targetAddr := &net.UDPAddr{IP: peerIP, Port: int(peerPort)}
+			// Parser l'adresse de A contenue dans le body
+			ipLen := int(msgLen) - 2
+			peerIP := make([]byte, ipLen)
+			copy(peerIP, buf[7:7+ipLen])
+			peerPort := binary.BigEndian.Uint16(buf[7+ipLen : 7+int(msgLen)])
+			targetAddr := &net.UDPAddr{IP: net.IP(peerIP), Port: int(peerPort)}
 
-				logDebug("[NAT] Reçu NatTraversalRequest2. Envoi Ping à %s\n", targetAddr)
+			logDebug("[NAT] NatTraversalRequest2 OK. Envoi Ping à %s\n", targetAddr)
 
-				// Envoi Ping (Type 0) pour ouvrir le NAT
-				randBuf := make([]byte, 4)
-				rand.Read(randBuf)
-				pingId := binary.BigEndian.Uint32(randBuf)
-				sendPacket(targetAddr, 0, pingId, nil, false)
-			}
+			// Envoyer Ping (0) à A pour ouvrir le NAT
+			randBuf := make([]byte, 4)
+			rand.Read(randBuf)
+			pingId := binary.BigEndian.Uint32(randBuf)
+			sendPacket(targetAddr, 0, pingId, nil, false)
 			continue
 		}
 
@@ -831,6 +887,8 @@ func handleUDP() {
 
 			remote := addr
 			msgId := id
+
+			rememberPeerNameForAddr(remote, senderName)
 
 			go func(name string, data, sig []byte, msgId uint32, remote *net.UDPAddr) {
 				// Politique : si on peut obtenir la clé du pair, on vérifie et on drop si invalide.
@@ -1163,7 +1221,22 @@ func startDownload(peerName, remotePath, destPath string) error {
 
 	// 2. Handshake (Hello/HelloReply)
 	if err := performHandshake(targetAddr); err != nil {
-		return err
+		// Si échec direct (timeout), tenter NAT traversal via serveur puis re-handshake
+		if isTimeoutErr(err) {
+			logDebug("[NAT] Handshake timeout avec %s, tentative NAT traversal via serveur...\n", targetAddr)
+			_ = requestNatTraversalViaServer(targetAddr)
+
+			// Laisser le temps au peer distant de nous pinger et d'ouvrir la translation
+			time.Sleep(800 * time.Millisecond)
+
+			if err2 := performHandshake(targetAddr); err2 == nil {
+				// ok
+			} else {
+				return err2
+			}
+		} else {
+			return err
+		}
 	}
 
 	// 3. Demander le Root Hash (Type 2)
@@ -1481,4 +1554,67 @@ func findEntryInDir(addr *net.UDPAddr, hash []byte, name string) ([]byte, bool, 
 		}
 	}
 	return nil, false, nil
+}
+
+// --- Nat traversal ---
+
+func rememberPeerNameForAddr(addr *net.UDPAddr, name string) {
+	addrToPeerMutex.Lock()
+	addrToPeerName[addr.String()] = name
+	addrToPeerMutex.Unlock()
+}
+
+func peerNameForAddr(addr *net.UDPAddr) (string, bool) {
+	addrToPeerMutex.RLock()
+	n, ok := addrToPeerName[addr.String()]
+	addrToPeerMutex.RUnlock()
+	return n, ok
+}
+
+// Encode une socket address au format du sujet: IPv4=6 bytes, IPv6=18 bytes
+func encodeSockaddr(a *net.UDPAddr) ([]byte, error) {
+	if a == nil || a.IP == nil {
+		return nil, fmt.Errorf("adresse UDP invalide")
+	}
+	if ip4 := a.IP.To4(); ip4 != nil {
+		b := make([]byte, 6)
+		copy(b[0:4], ip4)
+		binary.BigEndian.PutUint16(b[4:6], uint16(a.Port))
+		return b, nil
+	}
+	ip16 := a.IP.To16()
+	if ip16 == nil {
+		return nil, fmt.Errorf("IP invalide")
+	}
+	b := make([]byte, 18)
+	copy(b[0:16], ip16)
+	binary.BigEndian.PutUint16(b[16:18], uint16(a.Port))
+	return b, nil
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	// tes erreurs de timeout sont fmt.Errorf("timeout")
+	return strings.Contains(err.Error(), "timeout")
+}
+
+// Envoie NatTraversalRequest (type 4) au serveur, signé, avec l'adresse de B dans le body
+func requestNatTraversalViaServer(target *net.UDPAddr) error {
+	if currentPrivateKey == nil || currentName == "" {
+		return fmt.Errorf("NAT traversal impossible: pas enregistré (register)")
+	}
+	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
+	if err != nil {
+		return err
+	}
+	body, err := encodeSockaddr(target)
+	if err != nil {
+		return err
+	}
+
+	// Type 4 doit être signé (sujet), et S répond Ok immédiatement (subproto non fiable)
+	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
+	return err
 }
