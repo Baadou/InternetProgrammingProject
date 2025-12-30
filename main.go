@@ -1753,40 +1753,52 @@ func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, every time.D
 // - Tente plusieurs handshakes directs courts
 // - Stoppe automatiquement le pump dès succès (cancel)
 func handshakeWithParallelNatTraversal(targetAddr *net.UDPAddr) error {
-	// Budget global augmenté pour permettre la résolution de clé par le pair distant (HTTP)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Budget global (évite de boucler trop longtemps)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	// Pump NAT traversal toutes les 1s (un peu plus lent pour ne pas spammer, mais régulier)
-	go natTraversalPump(ctx, targetAddr, 1*time.Second)
+	// Pump NAT traversal toutes les 700ms tant que pas connecté
+	go natTraversalPump(ctx, targetAddr, 700*time.Millisecond)
 
-	// Tentatives handshake : on utilise des timeouts plus longs car le pair distant
-	// doit contacter le serveur pour avoir notre clé publique avant de répondre HelloReply.
-	timeouts := []time.Duration{5 * time.Second, 10 * time.Second, 10 * time.Second}
+	// Tentatives handshake (direct) : courtes et progressives
+	// Idée: le NAT punch peut rendre la tentative 2/3 effective sans attendre 15s. [file:4]
+	timeouts := []time.Duration{1500 * time.Millisecond, 2500 * time.Millisecond, 4 * time.Second}
 
 	var lastErr error
-	for i, t := range timeouts {
+	for _, t := range timeouts {
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {
 				return lastErr
 			}
-			return fmt.Errorf("handshake timeout (global)")
+			return fmt.Errorf("handshake timeout")
 		default:
 		}
 
-		fmt.Printf("Tentative handshake %d/%d vers %s (timeout %v)...\n", i+1, len(timeouts), targetAddr, t)
 		if err := performHandshakeWithTimeout(targetAddr, t); err == nil {
 			// Succès: stoppe le pump NAT traversal
 			cancel()
 			return nil
 		} else {
 			lastErr = err
-			logDebug("Echec tentative %d: %v\n", i+1, err)
 		}
 	}
 
-	return fmt.Errorf("toutes les tentatives ont échoué: %v", lastErr)
+	// Attendre encore un peu tant que le budget global n'est pas dépassé,
+	// avec une dernière tentative "moyenne" (utile sur 5G).
+	select {
+	case <-ctx.Done():
+		return lastErr
+	case <-time.After(800 * time.Millisecond):
+	}
+
+	if err := performHandshakeWithTimeout(targetAddr, 4*time.Second); err == nil {
+		cancel()
+		return nil
+	} else {
+		lastErr = err
+	}
+	return lastErr
 }
 
 // Parse
