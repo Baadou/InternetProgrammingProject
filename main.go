@@ -440,6 +440,7 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 				nodeType := data[0]
 				switch nodeType {
 				case 0: // Chunk
+					// On ouvre en Append car c'est une écriture séquentielle gérée par le Receiver
 					f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 					if err != nil {
 						return err
@@ -1450,10 +1451,9 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 
 	switch nodeType {
 	case 0: // Chunk (Fichier)
-		// Ajouter le contenu au fichier (ou créer le fichier)
-		// Note: Pour simplifier, Chunk écrit directement, mais dans un BigNode c'est concaténé.
-		// Ici on suppose que 'path' est le fichier final.
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		// Si c'est un fichier simple (pas un BigNode), on l'écrase pour éviter l'append infini
+		// Note: Si ce Chunk fait partie d'un BigNode, c'est downloadBigNodeParallel qui gère l'écriture
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		if err != nil {
 			return err
 		}
@@ -1491,6 +1491,12 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 		// (Dans une implémentation robuste, on gérerait mieux l'ouverture)
 		if len(content)%32 != 0 {
 			return fmt.Errorf("nœud Big corrompu")
+		}
+		// Pour un BigNode racine, on doit s'assurer que le fichier est vide au départ
+		// On le tronque ici avant de lancer le téléchargement parallèle qui fera des Append
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err == nil {
+			f.Close()
 		}
 		return downloadBigNodeParallel(addr, content, path)
 
