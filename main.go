@@ -1723,8 +1723,6 @@ func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error
 		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
 	}
 
-	fmt.Printf("Handshake avec %s...\n", addr)
-
 	nameBytes := []byte(currentName)
 	body := make([]byte, 4+len(nameBytes))
 	binary.BigEndian.PutUint32(body[0:4], 0)
