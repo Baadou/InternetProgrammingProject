@@ -74,7 +74,7 @@ func main() {
 	fmt.Println("  peers           : Lister les pairs connus du serveur")
 	fmt.Println("  register <nom>  : S'enregistrer (envoie la clé publique)")
 	fmt.Println("  share <dossier> : Indexer et partager un dossier local")
-	fmt.Println("  download <nom> [remote] <dest> : Télécharger un fichier ou dossier")
+	fmt.Println("  download <nom> [remote] <dest> : Télécharger (utiliser \"\" pour les espaces)")
 	fmt.Println("  list            : Afficher les fichiers indexés localement")
 	fmt.Println("  ls <nom>        : Lister les fichiers d'un pair distant")
 	fmt.Println("  debug           : Activer/Désactiver le mode debug")
@@ -99,7 +99,7 @@ func main() {
 		}
 
 		input = strings.TrimSpace(input)
-		parts := strings.Fields(input)
+		parts := parseCommandLine(input)
 		if len(parts) == 0 {
 			continue
 		}
@@ -141,7 +141,7 @@ func main() {
 				fmt.Println("Usage: register <nom>")
 				continue
 			}
-			name := parts[1]
+			name := strings.Join(parts[1:], " ")
 
 			// 1. Générer la paire de clés ECDSA
 			privateKey, err := generatePrivateKey()
@@ -187,21 +187,28 @@ func main() {
 					close(keepAliveStop) // Arrêter l'ancien ticker si on se ré-enregistre
 				}
 				keepAliveStop = make(chan struct{})
-
 				go func(name string, key []byte, priv *ecdsa.PrivateKey, stop <-chan struct{}) {
-					ticker := time.NewTicker(25 * time.Minute) // Rafraîchir avant l'expiration de 30min
-					defer ticker.Stop()
+					udpTicker := time.NewTicker(2 * time.Minute)   // < 4 min (keep NAT mapping)
+					httpTicker := time.NewTicker(25 * time.Minute) // avant expiration 30 min
+					defer udpTicker.Stop()
+					defer httpTicker.Stop()
+
 					for {
 						select {
-						case <-ticker.C:
+						case <-udpTicker.C:
+							sendPingToServer()
+
+						case <-httpTicker.C:
 							logDebug("[Auto-Refresh] Rafraîchissement de l'enregistrement pour %s...\n", name)
-							registerKey(name, key)        // HTTP PUT
-							sendHelloToServer(name, priv) // UDP Hello
+							_ = registerKey(name, key)
+							sendHelloToServer(name, priv)
+
 						case <-stop:
 							return
 						}
 					}
 				}(name, formattedKey, privateKey, keepAliveStop)
+
 				keepAliveMutex.Unlock()
 			}
 		case "share":
@@ -209,7 +216,7 @@ func main() {
 				fmt.Println("Usage: share <chemin_dossier>")
 				continue
 			}
-			path := parts[1]
+			path := strings.Join(parts[1:], " ")
 			fmt.Printf("Indexation de '%s' en cours...\n", path)
 			hash, err := indexDirectory(path)
 			if err != nil {
@@ -254,7 +261,7 @@ func main() {
 				fmt.Println("Usage: ls <nom_pair>")
 				continue
 			}
-			peerName := parts[1]
+			peerName := strings.Join(parts[1:], " ")
 			fmt.Printf("Récupération de la liste des fichiers de %s...\n", peerName)
 			err := listRemoteFiles(peerName)
 			if err != nil {
@@ -1617,4 +1624,47 @@ func requestNatTraversalViaServer(target *net.UDPAddr) error {
 	// Type 4 doit être signé (sujet), et S répond Ok immédiatement (subproto non fiable)
 	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
 	return err
+}
+
+// -- keepAlive --
+
+func sendPingToServer() {
+	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
+	if err != nil {
+		logDebug("[KeepAlive] ResolveUDPAddr serveur: %v\n", err)
+		return
+	}
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	// Ping = 0, body vide, non signé
+	sendPacket(serverAddr, 0, id, nil, false)
+	logDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
+}
+
+// parseCommandLine découpe la ligne de commande en respectant les guillemets
+func parseCommandLine(input string) []string {
+	var args []string
+	var current strings.Builder
+	inQuote := false
+
+	for _, r := range input {
+		if r == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if (r == ' ' || r == '\t') && !inQuote {
+			if current.Len() > 0 {
+				args = append(args, current.String())
+				current.Reset()
+			}
+		} else {
+			current.WriteRune(r)
+		}
+	}
+	if current.Len() > 0 {
+		args = append(args, current.String())
+	}
+	return args
 }
