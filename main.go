@@ -1043,6 +1043,11 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 		copy(buf[7+bodyLen:], sig)
 	}
 
+	// Affiche l'envoi même sans debug pour tracer les tentatives
+	if msgType == 1 { // Hello
+		fmt.Printf("Envoi Hello vers %s\n", addr.String())
+	}
+
 	if _, err := udpConn.WriteToUDP(buf, addr); err != nil {
 		logDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
 		return err
