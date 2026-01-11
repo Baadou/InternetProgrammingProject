@@ -1,0 +1,681 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+)
+
+// --- FONCTIONS P2P UDP ---
+
+// sendHelloToServer envoie un message Hello (Type 1) au serveur
+func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
+	if err != nil {
+		fmt.Printf("Erreur parsing adresse serveur: %v\n", err)
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	// Récupérer toutes les IPs du serveur (IPv4 et IPv6)
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		fmt.Printf("Erreur résolution DNS serveur: %v\n", err)
+		return
+	}
+
+	// Générer un ID aléatoire
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+	packet := makeHelloPacket(1, name, key, id) // Type 1 = Hello
+
+	for _, ip := range ips {
+		serverAddr := &net.UDPAddr{IP: ip, Port: port}
+		if _, err := udpConn.WriteToUDP(packet, serverAddr); err != nil {
+			logDebug("Echec envoi Hello vers %s: %v\n", serverAddr, err)
+		} else {
+			fmt.Printf("Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
+		}
+	}
+}
+
+// handleUDP écoute les paquets entrants et répond aux Hello du serveur
+func handleUDP() {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := udpConn.ReadFromUDP(buf)
+		if err != nil {
+			fmt.Printf("Erreur lecture UDP: %v\n", err)
+			continue
+		}
+		logDebug("[DEBUG] Reçu %d octets de %s\n", n, addr)
+		logDebug("[DEBUG] Hex: %x\n", buf[:n])
+
+		// Analyse minimale du header (7 octets)
+		// Id (4) | Type (1) | Length (2)
+		if n < 7 {
+			logDebug("[DEBUG] Paquet ignoré (trop court)\n")
+			continue
+		}
+		msgType := buf[4]
+		msgLen := binary.BigEndian.Uint16(buf[5:7])
+		id := binary.BigEndian.Uint32(buf[0:4])
+		logDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
+
+		// --- GESTION DES RÉPONSES (Pour le téléchargement / handshake) ---
+		// Les réponses sont de type >= 128 (Ok=128, HelloReply=130, RootReply=131, Datum=132, NoDatum=133, Error=129).
+		if msgType >= 128 {
+			pendingMutex.Lock()
+			ch, exists := pendingRequests[id]
+			pendingMutex.Unlock()
+
+			if exists {
+				if n < int(7+msgLen) {
+					logDebug("[DEBUG] paquet réponse tronqué: n=%d msgLen=%d\n", n, msgLen)
+					continue
+				}
+
+				rp := responsePacket{
+					msgType:    msgType,
+					body:       append([]byte(nil), buf[7:7+msgLen]...),
+					signedData: append([]byte(nil), buf[:7+msgLen]...),
+					from:       addr,
+					signed:     false,
+					signature:  nil,
+				}
+
+				// Signature optionnelle: 64 bytes après le body, les bytes extra sont ignorés.
+				if n >= int(7+msgLen+64) {
+					rp.signed = true
+					rp.signature = append([]byte(nil), buf[7+msgLen:7+msgLen+64]...)
+				}
+
+				select {
+				case ch <- rp:
+				default:
+					// channel plein => on drop
+				}
+			}
+			continue
+		}
+
+		// --- GESTION DES REQUÊTES P2P (Minimal Solution) ---
+
+		// Ping = 0 -> Ok = 128 (corps vide)
+		if msgType == 0 && msgLen == 0 {
+			sendPacket(addr, 128, id, nil, false)
+			continue
+		}
+
+		// Type 2 : RootRequest (Demande du hash racine)
+		if msgType == 2 {
+			fmt.Printf("[P2P] Reçu RootRequest de %s\n", addr)
+			if currentPrivateKey == nil {
+				fmt.Println("  /! Impossible de répondre : Clé privée manquante (faites 'register').")
+				continue
+			}
+			if rootHash != nil {
+				// Réponse : RootReply (131), Signé, Body = RootHash (32 bytes)
+				sendPacket(addr, 131, id, rootHash, true)
+			} else {
+				fmt.Println("  /! Impossible de répondre : Aucun dossier partagé (faites 'share').")
+			}
+			continue
+		}
+
+		// Type 3 : DatumRequest (Demande d'un bloc de données)
+		if msgType == 3 {
+			if msgLen != 32 {
+				continue
+			}
+			requestedHash := buf[7 : 7+32]
+			dbMutex.RLock()
+			data, exists := database[string(requestedHash)]
+			dbMutex.RUnlock()
+
+			if exists {
+				// Réponse : Datum (132), NON signé, Body = Hash(32) || Value(...)
+				datumBody := make([]byte, 32+len(data))
+				copy(datumBody[:32], requestedHash)
+				copy(datumBody[32:], data)
+				sendPacket(addr, 132, id, datumBody, false)
+
+			} else {
+				// Réponse : NoDatum (133), Signé, Body = Hash demandé
+				sendPacket(addr, 133, id, requestedHash, true)
+			}
+			continue
+		}
+
+		// Type 5 : NatTraversalRequest2 (doit être signé, sinon DROP)
+		if msgType == 5 {
+			// Vérifier que la signature est présente
+			if n < int(7+msgLen+64) {
+				logDebug("[NAT] NatTraversalRequest2 drop: pas de signature (n=%d msgLen=%d)\n", n, msgLen)
+				continue
+			}
+
+			// Vérifier longueur body = 6 (IPv4) ou 18 (IPv6)
+			if msgLen != 6 && msgLen != 18 {
+				logDebug("[NAT] NatTraversalRequest2 drop: taille body invalide (%d)\n", msgLen)
+				continue
+			}
+
+			// Récupérer le nom du peer émetteur pour vérifier la signature
+			senderName, ok := peerNameForAddr(addr)
+			if !ok {
+				// On ne peut pas vérifier => DROP (conforme "should be dropped if not correctly signed")
+				logDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
+				continue
+			}
+
+			// Copie défensive des bytes à vérifier/signature
+			dataToVerify := make([]byte, 7+msgLen)
+			copy(dataToVerify, buf[:7+msgLen])
+			signature := make([]byte, 64)
+			copy(signature, buf[7+msgLen:7+msgLen+64])
+
+			// Obtenir clé publique du sender et vérifier signature
+			keyBytes, err := getPeerKey(senderName)
+			if err != nil {
+				logDebug("[NAT] NatTraversalRequest2 drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				continue
+			}
+			pubKey := decodePublicKey(keyBytes)
+			if pubKey == nil || !verifySignature(dataToVerify, signature, pubKey) {
+				logDebug("[NAT] NatTraversalRequest2 drop: signature invalide (sender=%s, addr=%s)\n", senderName, addr.String())
+				continue
+			}
+
+			// Signature OK: répondre Ok (128) à l'émetteur S
+			sendPacket(addr, 128, id, nil, false)
+
+			// Parser l'adresse de A contenue dans le body
+			ipLen := int(msgLen) - 2
+			peerIP := make([]byte, ipLen)
+			copy(peerIP, buf[7:7+ipLen])
+			peerPort := binary.BigEndian.Uint16(buf[7+ipLen : 7+int(msgLen)])
+			targetAddr := &net.UDPAddr{IP: net.IP(peerIP), Port: int(peerPort)}
+
+			logDebug("[NAT] NatTraversalRequest2 OK. Envoi Ping à %s\n", targetAddr)
+
+			// Envoyer Ping (0) à A pour ouvrir le NAT
+			randBuf := make([]byte, 4)
+			rand.Read(randBuf)
+			pingId := binary.BigEndian.Uint32(randBuf)
+			sendPacket(targetAddr, 0, pingId, nil, false)
+			continue
+		}
+
+		// Gestion des erreurs renvoyées par le serveur (Type 129)
+		if msgType == 129 {
+			var errMsg string
+			// Header de 7 octets standard
+			// Le corps commence à l'offset 7
+			if n >= 7+int(msgLen) {
+				errMsg = string(buf[7 : 7+int(msgLen)])
+			} else {
+				errMsg = fmt.Sprintf("[Erreur de taille] %s", string(buf[7:n]))
+			}
+			fmt.Printf("/! ERREUR REÇUE DU SERVEUR : %s\n", errMsg)
+		}
+
+		// Si on reçoit un Hello (Type 1), on doit répondre HelloReply (Type 130)
+		// C'est l'étape de vérification du serveur
+		// Si on reçoit un Hello (Type 1), on doit répondre HelloReply (Type 130)
+		if msgType == 1 {
+			logDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")
+
+			// Hello signé doit contenir : header(7) + body(msgLen) + signature(64)
+			if n < int(7+msgLen+64) {
+				logDebug("[DEBUG] Hello drop: trop court pour contenir la signature\n")
+				continue
+			}
+			if msgLen <= 4 {
+				logDebug("[DEBUG] Hello drop: body trop court (pas de Name)\n")
+				continue
+			}
+
+			// Body = Extensions(4) + Name(...)
+			body := buf[7 : 7+msgLen]
+			senderName, err := parseHelloNameFromBody(body)
+			if err != nil || senderName == "" {
+				logDebug("[DEBUG] Hello drop: nom invalide\n")
+				continue
+			}
+
+			// Récupérer clé via serveur et vérifier (obligatoire)
+			keyBytes, err := getPeerKey(senderName)
+			if err != nil {
+				logDebug("[DEBUG] Hello drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				continue
+			}
+			pubKey := decodePublicKey(keyBytes)
+			if pubKey == nil {
+				logDebug("[DEBUG] Hello drop: clé publique invalide (%s)\n", senderName)
+				continue
+			}
+
+			dataToVerify := make([]byte, 7+msgLen)
+			copy(dataToVerify, buf[:7+msgLen])
+
+			signature := make([]byte, 64)
+			copy(signature, buf[7+msgLen:7+msgLen+64])
+
+			if !verifySignature(dataToVerify, signature, pubKey) {
+				logDebug("[DEBUG] Hello drop: signature invalide (%s)\n", senderName)
+				continue
+			}
+
+			// Signature OK => apprendre l'association
+			rememberPeerNameForAddr(addr, senderName)
+
+			// Répondre HelloReply (130) signé
+			if currentPrivateKey == nil || currentName == "" {
+				logDebug("[DEBUG] Impossible de répondre HelloReply: pas enregistré (register).\n")
+				continue
+			}
+
+			reply := makeHelloPacket(130, currentName, currentPrivateKey, id)
+			if _, err := udpConn.WriteToUDP(reply, addr); err != nil {
+				logDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", addr, err)
+				continue
+			}
+			logDebug("[DEBUG] HelloReply envoyé à %s\n", addr)
+			continue
+		}
+
+	}
+}
+
+// makeHelloPacket construit un paquet Hello ou HelloReply signé
+func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint32) []byte {
+	// Structure:
+	// Header: Id (4), Type (1), Length (2) -> 7 octets sur le réseau
+	// Body: Extensions (4), Name (len(name))
+	// Signature: (64)
+
+	nameBytes := []byte(name)
+	bodyLen := 4 + len(nameBytes) // Extensions (4 octets) + Nom
+	totalLen := 7 + bodyLen + 64  // Header(7) + Body + Signature(64)
+
+	buf := make([]byte, totalLen)
+
+	// 1. Header
+	binary.BigEndian.PutUint32(buf[0:4], id)
+
+	buf[4] = msgType
+	binary.BigEndian.PutUint16(buf[5:7], uint16(bodyLen))
+
+	// 2. Body
+	// Extensions (32 bits) commence à l'offset 7 sur le réseau
+	binary.BigEndian.PutUint32(buf[7:11], 0)
+	// Name
+	copy(buf[11:], nameBytes)
+
+	// 3. Signature
+	dataToSign := buf[:7+bodyLen]
+
+	signature, err := signMessage(dataToSign, key)
+	if err != nil {
+		fmt.Printf("Erreur signature: %v\n", err)
+		return buf
+	}
+	copy(buf[7+bodyLen:], signature)
+	return buf
+}
+
+// sendPacket est une fonction générique pour envoyer des paquets P2P
+func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign bool) error {
+	bodyLen := len(body)
+	totalLen := 7 + bodyLen
+	if sign {
+		totalLen += 64
+	}
+
+	buf := make([]byte, totalLen)
+
+	// Header
+	binary.BigEndian.PutUint32(buf[0:4], id)
+	buf[4] = msgType
+	binary.BigEndian.PutUint16(buf[5:7], uint16(bodyLen))
+
+	// Body
+	if bodyLen > 0 {
+		copy(buf[7:7+bodyLen], body)
+	}
+
+	// Signature (si requise)
+	if sign {
+		if currentPrivateKey == nil {
+			logDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
+			return fmt.Errorf("signature requise mais pas de clé privée")
+		}
+		sig, err := signMessage(buf[:7+bodyLen], currentPrivateKey) // signature sur header+body [file:1]
+		if err != nil {
+			logDebug("[DEBUG] sendPacket: erreur signature: %v\n", err)
+			return err
+		}
+		copy(buf[7+bodyLen:], sig)
+	}
+
+	// Affiche l'envoi même sans debug pour tracer les tentatives
+	if msgType == 1 { // Hello
+		fmt.Printf("Envoi Hello vers %s\n", addr.String())
+	}
+
+	if _, err := udpConn.WriteToUDP(buf, addr); err != nil {
+		logDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
+		return err
+	}
+	return nil
+}
+
+// requestData envoie une requête et attend la réponse via channel
+func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]byte, error) {
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	ch := make(chan responsePacket, 1)
+	pendingMutex.Lock()
+	pendingRequests[id] = ch
+	pendingMutex.Unlock()
+
+	defer func() {
+		pendingMutex.Lock()
+		delete(pendingRequests, id)
+		pendingMutex.Unlock()
+	}()
+
+	if err := sendPacket(addr, msgType, id, body, sign); err != nil {
+		return nil, err
+	}
+
+	select {
+	case resp := <-ch:
+		if !expectedReplyOK(msgType, resp.msgType) {
+			return nil, fmt.Errorf("réponse inattendue: reqType=%d respType=%d", msgType, resp.msgType)
+		}
+
+		// Vérif signatures requises (HelloReply/RootReply/NoDatum)
+		if err := verifySignedReplyIfRequired(resp); err != nil {
+			return nil, err
+		}
+
+		if resp.msgType == 129 { // Error
+			return nil, fmt.Errorf("erreur distante: %s", string(resp.body))
+		}
+		if resp.msgType == 133 { // NoDatum (déjà vérifié)
+			return nil, fmt.Errorf("pair a répondu NoDatum (donnée introuvable)")
+		}
+
+		// Décodage Datum: Body = Hash(32) || Value(...)
+		if msgType == 3 && resp.msgType == 132 {
+			if len(resp.body) < 32 {
+				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.body))
+			}
+			gotHash := resp.body[:32]
+			value := resp.body[32:]
+
+			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
+				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
+			}
+			sum := sha256.Sum256(value)
+			if !bytes.Equal(sum[:], gotHash) {
+				return nil, fmt.Errorf("Datum invalide: sha256(value) != hash")
+			}
+			return value, nil
+		}
+
+		return resp.body, nil
+
+	case <-time.After(5 * time.Second):
+		return nil, fmt.Errorf("timeout")
+	}
+}
+
+func requestDataWithTimeout(addr *net.UDPAddr, msgType uint8, body []byte, sign bool, timeout time.Duration) ([]byte, error) {
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	ch := make(chan responsePacket, 1)
+	pendingMutex.Lock()
+	pendingRequests[id] = ch
+	pendingMutex.Unlock()
+
+	defer func() {
+		pendingMutex.Lock()
+		delete(pendingRequests, id)
+		pendingMutex.Unlock()
+	}()
+
+	if err := sendPacket(addr, msgType, id, body, sign); err != nil {
+		return nil, err
+	}
+
+	select {
+	case resp := <-ch:
+		if !expectedReplyOK(msgType, resp.msgType) {
+			return nil, fmt.Errorf("réponse inattendue: reqType=%d respType=%d", msgType, resp.msgType)
+		}
+
+		if err := verifySignedReplyIfRequired(resp); err != nil {
+			return nil, err
+		}
+
+		if resp.msgType == 129 {
+			return nil, fmt.Errorf("erreur distante: %s", string(resp.body))
+		}
+		if resp.msgType == 133 {
+			return nil, fmt.Errorf("pair a répondu NoDatum")
+		}
+
+		if msgType == 3 && resp.msgType == 132 {
+			if len(resp.body) < 32 {
+				return nil, fmt.Errorf("Datum invalide: body trop court (%d)", len(resp.body))
+			}
+			gotHash := resp.body[:32]
+			value := resp.body[32:]
+			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
+				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
+			}
+			sum := sha256.Sum256(value)
+			if !bytes.Equal(sum[:], gotHash) {
+				return nil, fmt.Errorf("Datum invalide: sha256(value) != hash")
+			}
+			return value, nil
+		}
+
+		return resp.body, nil
+
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("timeout")
+	}
+}
+
+func expectedReplyOK(reqType, respType uint8) bool {
+	switch reqType {
+	case 0: // Ping
+		return respType == 128 || respType == 129
+	case 1: // Hello
+		return respType == 130 || respType == 129
+	case 2: // RootRequest
+		return respType == 131 || respType == 129
+	case 3: // DatumRequest
+		return respType == 132 || respType == 133 || respType == 129
+	case 4: // NatTraversalRequest
+		return respType == 128 || respType == 129
+	default:
+		// permissif
+		return true
+	}
+}
+
+func verifySignedReplyIfRequired(resp responsePacket) error {
+	// Le sujet impose la signature pour HelloReply(130), RootReply(131), NoDatum(133). [project.pdf]
+	switch resp.msgType {
+	case 130: // HelloReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("HelloReply non signé (invalide)")
+		}
+		senderName, err := parseHelloNameFromBody(resp.body)
+		if err != nil {
+			return fmt.Errorf("HelloReply invalide: %v", err)
+		}
+
+		keyBytes, err := getPeerKey(senderName)
+		if err != nil {
+			return fmt.Errorf("HelloReply: impossible de récupérer la clé de %s: %v", senderName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("HelloReply: clé publique invalide pour %s", senderName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("HelloReply: signature invalide (sender=%s)", senderName)
+		}
+
+		// Association apprise: utile pour vérifier RootReply/NoDatum ensuite et pour NAT traversal.
+		rememberPeerNameForAddr(resp.from, senderName)
+		return nil
+
+	case 131: // RootReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("RootReply non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("RootReply: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := getPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("RootReply: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("RootReply: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("RootReply: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+
+	case 133: // NoDatum (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("NoDatum non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("NoDatum: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := getPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("NoDatum: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("NoDatum: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("NoDatum: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+
+	default:
+		// Datum(132) et Ok(128) ne sont pas requis signés
+		return nil
+	}
+}
+
+func sendPingToPeer(addr *net.UDPAddr) {
+	randBuf := make([]byte, 4)
+	_, _ = rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+	sendPacket(addr, 0, id, nil, false)
+}
+
+func ensurePeerKeepAlive(addr *net.UDPAddr) {
+	k := addrKey(addr)
+	if k == "" {
+		return
+	}
+
+	peerKeepAliveMutex.Lock()
+	// Déjà actif -> rien à faire
+	if _, ok := peerKeepAlive[k]; ok {
+		peerKeepAliveMutex.Unlock()
+		return
+	}
+
+	stop := make(chan struct{})
+	peerKeepAlive[k] = stop
+	peerKeepAliveMutex.Unlock()
+
+	// On capture l'adresse à pinger (copie défensive)
+	a := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+
+	go func(stopCh <-chan struct{}, peer string, target *net.UDPAddr) {
+		ticker := time.NewTicker(2 * time.Minute) // < 4 min (keep NAT mapping)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				sendPingToPeer(target)
+			case <-stopCh:
+				return
+			}
+		}
+	}(stop, k, a)
+}
+
+// -- keepAlive --
+
+func sendPingToServer() {
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
+	if err != nil {
+		logDebug("[KeepAlive] Erreur parsing adresse serveur: %v\n", err)
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		logDebug("[KeepAlive] Erreur résolution DNS serveur: %v\n", err)
+		return
+	}
+
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	for _, ip := range ips {
+		serverAddr := &net.UDPAddr{IP: ip, Port: port}
+		// Ping = 0, body vide, non signé
+		sendPacket(serverAddr, 0, id, nil, false)
+		logDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
+	}
+}
+
+func stopPeerKeepAliveByKey(k string) {
+	if k == "" {
+		return
+	}
+
+	peerKeepAliveMutex.Lock()
+	ch, ok := peerKeepAlive[k]
+	if ok {
+		delete(peerKeepAlive, k)
+		close(ch)
+	}
+	peerKeepAliveMutex.Unlock()
+}
