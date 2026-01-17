@@ -72,6 +72,11 @@ func processDirectory(dirPath string) ([]byte, error) {
 		return dirEntries[i].name < dirEntries[j].name
 	})
 
+	// Si le dossier est vide, on crée un nœud Directory vide (Type 1) et on retourne son hash
+	if len(dirEntries) == 0 {
+		return storeNode([]byte{1}), nil
+	}
+
 	// Création des nœuds Directory (Type 1) - Max 16 entrées par nœud
 	var chunkHashes [][]byte
 	for i := 0; i < len(dirEntries); i += 16 {
@@ -138,6 +143,9 @@ func processFile(filePath string) ([]byte, error) {
 
 // buildMerkleTree construit l'arbre récursivement pour Big (type 2) ou BigDirectory (type 3)
 func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
+	if len(hashes) == 0 {
+		return nil, fmt.Errorf("buildMerkleTree appelé avec une liste vide")
+	}
 	if len(hashes) == 1 {
 		return hashes[0], nil
 	}
