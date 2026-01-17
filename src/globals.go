@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"crypto/ecdsa"
@@ -11,14 +11,14 @@ const ServerURL = "https://jch.irif.fr:8443"
 const ServerUDPAddr = "jch.irif.fr:8443"
 
 // Variables globales pour gérer l'état et la connexion UDP
-var udpConn *net.UDPConn
-var currentPrivateKey *ecdsa.PrivateKey
-var currentName string
+var UdpConn *net.UDPConn
+var CurrentPrivateKey *ecdsa.PrivateKey
+var CurrentName string
 
 // Base de données en mémoire pour le Merkle Tree : Hash (string) -> Data (bytes)
 var database = make(map[string][]byte)
 var dbMutex sync.RWMutex
-var rootHash []byte
+var RootHash []byte
 
 // Gestion des requêtes sortantes (pour le téléchargement)
 type responsePacket struct {
@@ -37,11 +37,11 @@ var pendingRequests = make(map[uint32]chan responsePacket)
 var pendingMutex sync.Mutex
 
 // Mode debug
-var debugMode = false
+var DebugMode = false
 
 // Gestion du rafraîchissement automatique (Keep-Alive)
-var keepAliveStop chan struct{}
-var keepAliveMutex sync.Mutex
+var KeepAliveStop chan struct{}
+var KeepAliveMutex sync.Mutex
 
 var peerKeepAlive = make(map[string]chan struct{})
 var peerKeepAliveMutex sync.Mutex

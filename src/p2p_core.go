@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"bytes"
@@ -15,7 +15,7 @@ import (
 // --- FONCTIONS P2P UDP ---
 
 // sendHelloToServer envoie un message Hello (Type 1) au serveur
-func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
+func SendHelloToServer(name string, key *ecdsa.PrivateKey) {
 	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
 	if err != nil {
 		fmt.Printf("Erreur parsing adresse serveur: %v\n", err)
@@ -38,8 +38,8 @@ func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
 
 	for _, ip := range ips {
 		serverAddr := &net.UDPAddr{IP: ip, Port: port}
-		if _, err := udpConn.WriteToUDP(packet, serverAddr); err != nil {
-			logDebug("Echec envoi Hello vers %s: %v\n", serverAddr, err)
+		if _, err := UdpConn.WriteToUDP(packet, serverAddr); err != nil {
+			LogDebug("Echec envoi Hello vers %s: %v\n", serverAddr, err)
 		} else {
 			fmt.Printf("Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
 		}
@@ -47,27 +47,27 @@ func sendHelloToServer(name string, key *ecdsa.PrivateKey) {
 }
 
 // handleUDP écoute les paquets entrants et répond aux Hello du serveur
-func handleUDP() {
+func HandleUDP() {
 	buf := make([]byte, 65535)
 	for {
-		n, addr, err := udpConn.ReadFromUDP(buf)
+		n, addr, err := UdpConn.ReadFromUDP(buf)
 		if err != nil {
 			fmt.Printf("Erreur lecture UDP: %v\n", err)
 			continue
 		}
-		logDebug("[DEBUG] Reçu %d octets de %s\n", n, addr)
-		logDebug("[DEBUG] Hex: %x\n", buf[:n])
+		LogDebug("[DEBUG] Reçu %d octets de %s\n", n, addr)
+		LogDebug("[DEBUG] Hex: %x\n", buf[:n])
 
 		// Analyse minimale du header (7 octets)
 		// Id (4) | Type (1) | Length (2)
 		if n < 7 {
-			logDebug("[DEBUG] Paquet ignoré (trop court)\n")
+			LogDebug("[DEBUG] Paquet ignoré (trop court)\n")
 			continue
 		}
 		msgType := buf[4]
 		msgLen := binary.BigEndian.Uint16(buf[5:7])
 		id := binary.BigEndian.Uint32(buf[0:4])
-		logDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
+		LogDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
 
 		// --- GESTION DES RÉPONSES (Pour le téléchargement / handshake) ---
 		// Les réponses sont de type >= 128 (Ok=128, HelloReply=130, RootReply=131, Datum=132, NoDatum=133, Error=129).
@@ -78,7 +78,7 @@ func handleUDP() {
 
 			if exists {
 				if n < int(7+msgLen) {
-					logDebug("[DEBUG] paquet réponse tronqué: n=%d msgLen=%d\n", n, msgLen)
+					LogDebug("[DEBUG] paquet réponse tronqué: n=%d msgLen=%d\n", n, msgLen)
 					continue
 				}
 
@@ -117,13 +117,13 @@ func handleUDP() {
 		// Type 2 : RootRequest (Demande du hash racine)
 		if msgType == 2 {
 			fmt.Printf("[P2P] Reçu RootRequest de %s\n", addr)
-			if currentPrivateKey == nil {
+			if CurrentPrivateKey == nil {
 				fmt.Println("  /! Impossible de répondre : Clé privée manquante (faites 'register').")
 				continue
 			}
-			if rootHash != nil {
+			if RootHash != nil {
 				// Réponse : RootReply (131), Signé, Body = RootHash (32 bytes)
-				sendPacket(addr, 131, id, rootHash, true)
+				sendPacket(addr, 131, id, RootHash, true)
 			} else {
 				fmt.Println("  /! Impossible de répondre : Aucun dossier partagé (faites 'share').")
 			}
@@ -158,13 +158,13 @@ func handleUDP() {
 		if msgType == 5 {
 			// Vérifier que la signature est présente
 			if n < int(7+msgLen+64) {
-				logDebug("[NAT] NatTraversalRequest2 drop: pas de signature (n=%d msgLen=%d)\n", n, msgLen)
+				LogDebug("[NAT] NatTraversalRequest2 drop: pas de signature (n=%d msgLen=%d)\n", n, msgLen)
 				continue
 			}
 
 			// Vérifier longueur body = 6 (IPv4) ou 18 (IPv6)
 			if msgLen != 6 && msgLen != 18 {
-				logDebug("[NAT] NatTraversalRequest2 drop: taille body invalide (%d)\n", msgLen)
+				LogDebug("[NAT] NatTraversalRequest2 drop: taille body invalide (%d)\n", msgLen)
 				continue
 			}
 
@@ -172,7 +172,7 @@ func handleUDP() {
 			senderName, ok := peerNameForAddr(addr)
 			if !ok {
 				// On ne peut pas vérifier => DROP (conforme "should be dropped if not correctly signed")
-				logDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
+				LogDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
 				continue
 			}
 
@@ -183,14 +183,14 @@ func handleUDP() {
 			copy(signature, buf[7+msgLen:7+msgLen+64])
 
 			// Obtenir clé publique du sender et vérifier signature
-			keyBytes, err := getPeerKey(senderName)
+			keyBytes, err := GetPeerKey(senderName)
 			if err != nil {
-				logDebug("[NAT] NatTraversalRequest2 drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				LogDebug("[NAT] NatTraversalRequest2 drop: impossible getPeerKey(%s): %v\n", senderName, err)
 				continue
 			}
 			pubKey := decodePublicKey(keyBytes)
 			if pubKey == nil || !verifySignature(dataToVerify, signature, pubKey) {
-				logDebug("[NAT] NatTraversalRequest2 drop: signature invalide (sender=%s, addr=%s)\n", senderName, addr.String())
+				LogDebug("[NAT] NatTraversalRequest2 drop: signature invalide (sender=%s, addr=%s)\n", senderName, addr.String())
 				continue
 			}
 
@@ -204,7 +204,7 @@ func handleUDP() {
 			peerPort := binary.BigEndian.Uint16(buf[7+ipLen : 7+int(msgLen)])
 			targetAddr := &net.UDPAddr{IP: net.IP(peerIP), Port: int(peerPort)}
 
-			logDebug("[NAT] NatTraversalRequest2 OK. Envoi Ping à %s\n", targetAddr)
+			LogDebug("[NAT] NatTraversalRequest2 OK. Envoi Ping à %s\n", targetAddr)
 
 			// Envoyer Ping (0) à A pour ouvrir le NAT
 			randBuf := make([]byte, 4)
@@ -231,15 +231,15 @@ func handleUDP() {
 		// C'est l'étape de vérification du serveur
 		// Si on reçoit un Hello (Type 1), on doit répondre HelloReply (Type 130)
 		if msgType == 1 {
-			logDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")
+			LogDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")
 
 			// Hello signé doit contenir : header(7) + body(msgLen) + signature(64)
 			if n < int(7+msgLen+64) {
-				logDebug("[DEBUG] Hello drop: trop court pour contenir la signature\n")
+				LogDebug("[DEBUG] Hello drop: trop court pour contenir la signature\n")
 				continue
 			}
 			if msgLen <= 4 {
-				logDebug("[DEBUG] Hello drop: body trop court (pas de Name)\n")
+				LogDebug("[DEBUG] Hello drop: body trop court (pas de Name)\n")
 				continue
 			}
 
@@ -247,19 +247,19 @@ func handleUDP() {
 			body := buf[7 : 7+msgLen]
 			senderName, err := parseHelloNameFromBody(body)
 			if err != nil || senderName == "" {
-				logDebug("[DEBUG] Hello drop: nom invalide\n")
+				LogDebug("[DEBUG] Hello drop: nom invalide\n")
 				continue
 			}
 
 			// Récupérer clé via serveur et vérifier (obligatoire)
-			keyBytes, err := getPeerKey(senderName)
+			keyBytes, err := GetPeerKey(senderName)
 			if err != nil {
-				logDebug("[DEBUG] Hello drop: impossible getPeerKey(%s): %v\n", senderName, err)
+				LogDebug("[DEBUG] Hello drop: impossible getPeerKey(%s): %v\n", senderName, err)
 				continue
 			}
 			pubKey := decodePublicKey(keyBytes)
 			if pubKey == nil {
-				logDebug("[DEBUG] Hello drop: clé publique invalide (%s)\n", senderName)
+				LogDebug("[DEBUG] Hello drop: clé publique invalide (%s)\n", senderName)
 				continue
 			}
 
@@ -270,7 +270,7 @@ func handleUDP() {
 			copy(signature, buf[7+msgLen:7+msgLen+64])
 
 			if !verifySignature(dataToVerify, signature, pubKey) {
-				logDebug("[DEBUG] Hello drop: signature invalide (%s)\n", senderName)
+				LogDebug("[DEBUG] Hello drop: signature invalide (%s)\n", senderName)
 				continue
 			}
 
@@ -278,17 +278,17 @@ func handleUDP() {
 			rememberPeerNameForAddr(addr, senderName)
 
 			// Répondre HelloReply (130) signé
-			if currentPrivateKey == nil || currentName == "" {
-				logDebug("[DEBUG] Impossible de répondre HelloReply: pas enregistré (register).\n")
+			if CurrentPrivateKey == nil || CurrentName == "" {
+				LogDebug("[DEBUG] Impossible de répondre HelloReply: pas enregistré (register).\n")
 				continue
 			}
 
-			reply := makeHelloPacket(130, currentName, currentPrivateKey, id)
-			if _, err := udpConn.WriteToUDP(reply, addr); err != nil {
-				logDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", addr, err)
+			reply := makeHelloPacket(130, CurrentName, CurrentPrivateKey, id)
+			if _, err := UdpConn.WriteToUDP(reply, addr); err != nil {
+				LogDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", addr, err)
 				continue
 			}
-			logDebug("[DEBUG] HelloReply envoyé à %s\n", addr)
+			LogDebug("[DEBUG] HelloReply envoyé à %s\n", addr)
 			continue
 		}
 
@@ -354,13 +354,13 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 
 	// Signature (si requise)
 	if sign {
-		if currentPrivateKey == nil {
-			logDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
+		if CurrentPrivateKey == nil {
+			LogDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
 			return fmt.Errorf("signature requise mais pas de clé privée")
 		}
-		sig, err := signMessage(buf[:7+bodyLen], currentPrivateKey) // signature sur header+body [file:1]
+		sig, err := signMessage(buf[:7+bodyLen], CurrentPrivateKey) // signature sur header+body [file:1]
 		if err != nil {
-			logDebug("[DEBUG] sendPacket: erreur signature: %v\n", err)
+			LogDebug("[DEBUG] sendPacket: erreur signature: %v\n", err)
 			return err
 		}
 		copy(buf[7+bodyLen:], sig)
@@ -371,8 +371,8 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 		fmt.Printf("Envoi Hello vers %s\n", addr.String())
 	}
 
-	if _, err := udpConn.WriteToUDP(buf, addr); err != nil {
-		logDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
+	if _, err := UdpConn.WriteToUDP(buf, addr); err != nil {
+		LogDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
 		return err
 	}
 	return nil
@@ -532,7 +532,7 @@ func verifySignedReplyIfRequired(resp responsePacket) error {
 			return fmt.Errorf("HelloReply invalide: %v", err)
 		}
 
-		keyBytes, err := getPeerKey(senderName)
+		keyBytes, err := GetPeerKey(senderName)
 		if err != nil {
 			return fmt.Errorf("HelloReply: impossible de récupérer la clé de %s: %v", senderName, err)
 		}
@@ -556,7 +556,7 @@ func verifySignedReplyIfRequired(resp responsePacket) error {
 		if !ok {
 			return fmt.Errorf("RootReply: peer inconnu pour %s (pas d'association)", resp.from.String())
 		}
-		keyBytes, err := getPeerKey(peerName)
+		keyBytes, err := GetPeerKey(peerName)
 		if err != nil {
 			return fmt.Errorf("RootReply: impossible de récupérer la clé de %s: %v", peerName, err)
 		}
@@ -577,7 +577,7 @@ func verifySignedReplyIfRequired(resp responsePacket) error {
 		if !ok {
 			return fmt.Errorf("NoDatum: peer inconnu pour %s (pas d'association)", resp.from.String())
 		}
-		keyBytes, err := getPeerKey(peerName)
+		keyBytes, err := GetPeerKey(peerName)
 		if err != nil {
 			return fmt.Errorf("NoDatum: impossible de récupérer la clé de %s: %v", peerName, err)
 		}
@@ -640,17 +640,17 @@ func ensurePeerKeepAlive(addr *net.UDPAddr) {
 
 // -- keepAlive --
 
-func sendPingToServer() {
+func SendPingToServer() {
 	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
 	if err != nil {
-		logDebug("[KeepAlive] Erreur parsing adresse serveur: %v\n", err)
+		LogDebug("[KeepAlive] Erreur parsing adresse serveur: %v\n", err)
 		return
 	}
 	port, _ := strconv.Atoi(portStr)
 
 	ips, err := net.LookupIP(host)
 	if err != nil {
-		logDebug("[KeepAlive] Erreur résolution DNS serveur: %v\n", err)
+		LogDebug("[KeepAlive] Erreur résolution DNS serveur: %v\n", err)
 		return
 	}
 
@@ -662,7 +662,7 @@ func sendPingToServer() {
 		serverAddr := &net.UDPAddr{IP: ip, Port: port}
 		// Ping = 0, body vide, non signé
 		sendPacket(serverAddr, 0, id, nil, false)
-		logDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
+		LogDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
 	}
 }
 

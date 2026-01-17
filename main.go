@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"projet_protocole/src"
 	"strings"
 	"time"
 )
@@ -27,13 +28,13 @@ func main() {
 
 	// Démarrer l'écoute UDP sur un port aléatoire
 	var err error
-	udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 0})
+	src.UdpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 0})
 	if err != nil {
 		fmt.Printf("Erreur démarrage UDP: %v\n", err)
 		return
 	}
-	fmt.Printf("Écoute UDP sur %s\n", udpConn.LocalAddr().String())
-	go handleUDP() // Goroutine pour gérer les messages entrants (Hello du serveur)
+	fmt.Printf("Écoute UDP sur %s\n", src.UdpConn.LocalAddr().String())
+	go src.HandleUDP() // Goroutine pour gérer les messages entrants (Hello du serveur)
 
 	for {
 		fmt.Print("> ")
@@ -43,7 +44,7 @@ func main() {
 		}
 
 		input = strings.TrimSpace(input)
-		parts := parseCommandLine(input)
+		parts := src.ParseCommandLine(input)
 		if len(parts) == 0 {
 			continue
 		}
@@ -52,7 +53,7 @@ func main() {
 
 		switch command {
 		case "peers":
-			peers, err := getPeerList()
+			peers, err := src.GetPeerList()
 			if err != nil {
 				fmt.Printf("Erreur : %v\n", err)
 			} else {
@@ -64,7 +65,7 @@ func main() {
 					fmt.Printf("\n--- Pair : %s ---\n", p)
 
 					// Récupérer et afficher la clé publique
-					key, err := getPeerKey(p)
+					key, err := src.GetPeerKey(p)
 					if err != nil {
 						fmt.Printf("  Clé      : [Erreur] %v\n", err)
 					} else {
@@ -72,7 +73,7 @@ func main() {
 					}
 
 					// Récupérer et afficher les adresses
-					addrs, err := getPeerAddresses(p)
+					addrs, err := src.GetPeerAddresses(p)
 					if err != nil {
 						fmt.Printf("  Adresses : [Erreur] %v\n", err)
 					} else {
@@ -88,7 +89,7 @@ func main() {
 			name := strings.Join(parts[1:], " ")
 
 			// 1. Générer la paire de clés ECDSA
-			privateKey, err := generatePrivateKey()
+			privateKey, err := src.GeneratePrivateKey()
 			if err != nil {
 				fmt.Printf("Erreur de génération de clé : %v\n", err)
 				continue
@@ -96,27 +97,26 @@ func main() {
 
 			// 2. Extraire et formater la clé publique en 64 octets
 			publicKey := privateKey.Public().(*ecdsa.PublicKey)
-			formattedKey := encodePublicKey(publicKey)
+			formattedKey := src.EncodePublicKey(publicKey)
 
 			// 3. S'enregistrer auprès du serveur
-			err = registerKey(name, formattedKey)
+			err = src.RegisterKey(name, formattedKey)
 			if err != nil {
 				fmt.Printf("Erreur d'enregistrement : %v\n", err)
 			} else {
 				fmt.Printf("Succès : Clé publique enregistrée pour '%s'.\n", name)
 
 				// Mise à jour de l'état global pour le handler UDP
-				currentPrivateKey = privateKey
-				currentName = name
+				src.CurrentPrivateKey = privateKey
+				src.CurrentName = name
 
 				// 4. Envoyer le Hello UDP au serveur pour enregistrer l'IP
-				sendHelloToServer(name, privateKey)
-
+				src.SendHelloToServer(name, privateKey)
 				// 5. Vérification automatique (Test NAT/Box)
 				fmt.Println("Vérification de la visibilité par le serveur (attente 2s)...")
 				time.Sleep(2 * time.Second) // Laisser le temps au serveur de répondre Hello et à nous de répondre HelloReply
 
-				addrs, err := getPeerAddresses(name)
+				addrs, err := src.GetPeerAddresses(name)
 				if err != nil || len(addrs) == 0 {
 					fmt.Println("ÉCHEC : Le serveur ne publie pas votre adresse IP.")
 					fmt.Println("    Cause : Votre Box ou Pare-feu bloque probablement le 'Hello' du serveur.")
@@ -126,11 +126,11 @@ func main() {
 				}
 
 				// 6. Lancer le rafraîchissement automatique (Keep-Alive)
-				keepAliveMutex.Lock()
-				if keepAliveStop != nil {
-					close(keepAliveStop) // Arrêter l'ancien ticker si on se ré-enregistre
+				src.KeepAliveMutex.Lock()
+				if src.KeepAliveStop != nil {
+					close(src.KeepAliveStop) // Arrêter l'ancien ticker si on se ré-enregistre
 				}
-				keepAliveStop = make(chan struct{})
+				src.KeepAliveStop = make(chan struct{})
 				go func(name string, key []byte, priv *ecdsa.PrivateKey, stop <-chan struct{}) {
 					udpTicker := time.NewTicker(2 * time.Minute)   // < 4 min (keep NAT mapping)
 					httpTicker := time.NewTicker(25 * time.Minute) // avant expiration 30 min
@@ -140,20 +140,20 @@ func main() {
 					for {
 						select {
 						case <-udpTicker.C:
-							sendPingToServer()
+							src.SendPingToServer()
 
 						case <-httpTicker.C:
-							logDebug("[Auto-Refresh] Rafraîchissement de l'enregistrement pour %s...\n", name)
-							_ = registerKey(name, key)
-							sendHelloToServer(name, priv)
+							src.LogDebug("[Auto-Refresh] Rafraîchissement de l'enregistrement pour %s...\n", name)
+							_ = src.RegisterKey(name, key)
+							src.SendHelloToServer(name, priv)
 
 						case <-stop:
 							return
 						}
 					}
-				}(name, formattedKey, privateKey, keepAliveStop)
+				}(name, formattedKey, privateKey, src.KeepAliveStop)
 
-				keepAliveMutex.Unlock()
+				src.KeepAliveMutex.Unlock()
 			}
 		case "share":
 			if len(parts) < 2 {
@@ -162,12 +162,12 @@ func main() {
 			}
 			path := strings.Join(parts[1:], " ")
 			fmt.Printf("Indexation de '%s' en cours...\n", path)
-			hash, err := indexDirectory(path)
+			hash, err := src.IndexDirectory(path)
 			if err != nil {
 				fmt.Printf("Erreur d'indexation : %v\n", err)
 			} else {
-				rootHash = hash
-				fmt.Printf("Succès ! Dossier partagé.\nRoot Hash : %x\n", rootHash)
+				src.RootHash = hash
+				fmt.Printf("Succès ! Dossier partagé.\nRoot Hash : %x\n", src.RootHash)
 			}
 		case "download":
 			if len(parts) < 3 {
@@ -181,25 +181,25 @@ func main() {
 				// Téléchargement complet : download <peer> <dest>
 				localDest = parts[2]
 				fmt.Printf("Téléchargement complet de %s vers %s...\n", peerName, localDest)
-				err = startDownload(peerName, "", localDest)
+				err = src.StartDownload(peerName, "", localDest)
 			} else {
 				// Téléchargement partiel : download <peer> <remote> <dest>
 				remotePath = parts[2]
 				localDest = parts[3]
 				fmt.Printf("Téléchargement de '%s' depuis %s vers %s...\n", remotePath, peerName, localDest)
-				err = startDownload(peerName, remotePath, localDest)
+				err = src.StartDownload(peerName, remotePath, localDest)
 			}
 
 			if err != nil {
 				fmt.Printf("Erreur de téléchargement : %v\n", err)
 			}
 		case "list":
-			if rootHash == nil {
+			if src.RootHash == nil {
 				fmt.Println("Aucun dossier partagé. Utilisez 'share <dossier>' d'abord.")
 				continue
 			}
 			fmt.Println("Contenu du dossier partagé :")
-			printMerkleTree(rootHash, "")
+			src.PrintMerkleTree(src.RootHash, "")
 		case "ls":
 			if len(parts) < 2 {
 				fmt.Println("Usage: ls <nom_pair>")
@@ -207,13 +207,13 @@ func main() {
 			}
 			peerName := strings.Join(parts[1:], " ")
 			fmt.Printf("Récupération de la liste des fichiers de %s...\n", peerName)
-			err := listRemoteFiles(peerName)
+			err := src.ListRemoteFiles(peerName)
 			if err != nil {
 				fmt.Printf("Erreur : %v\n", err)
 			}
 		case "debug":
-			debugMode = !debugMode
-			if debugMode {
+			src.DebugMode = !src.DebugMode
+			if src.DebugMode {
 				fmt.Println("Mode debug ACTIVÉ.")
 			} else {
 				fmt.Println("Mode debug DÉSACTIVÉ.")

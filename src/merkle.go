@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ func storeNode(data []byte) []byte {
 }
 
 // indexDirectory lance l'indexation récursive
-func indexDirectory(path string) ([]byte, error) {
+func IndexDirectory(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -161,7 +161,7 @@ func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
 }
 
 // printMerkleTree affiche récursivement la structure du dossier partagé
-func printMerkleTree(hash []byte, indent string) {
+func PrintMerkleTree(hash []byte, indent string) {
 	dbMutex.RLock()
 	data, exists := database[string(hash)]
 	dbMutex.RUnlock()
@@ -193,7 +193,7 @@ func printMerkleTree(hash []byte, indent string) {
 
 			if childExists && len(childData) > 0 && (childData[0] == 1 || childData[0] == 3) {
 				fmt.Println("/")
-				printMerkleTree(childHash, indent+"  ")
+				PrintMerkleTree(childHash, indent+"  ")
 			} else {
 				fmt.Println("")
 			}
@@ -203,7 +203,7 @@ func printMerkleTree(hash []byte, indent string) {
 			if i+32 > len(content) {
 				break
 			}
-			printMerkleTree(content[i:i+32], indent)
+			PrintMerkleTree(content[i:i+32], indent)
 		}
 	}
 }

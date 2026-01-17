@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"context"
@@ -71,7 +71,7 @@ func isTimeoutErr(err error) bool {
 
 // Envoie NatTraversalRequest (type 4) au serveur, signé, avec l'adresse de B dans le body
 func requestNatTraversalViaServer(target *net.UDPAddr) error {
-	if currentPrivateKey == nil || currentName == "" {
+	if CurrentPrivateKey == nil || CurrentName == "" {
 		return fmt.Errorf("NAT traversal impossible: pas enregistré (register)")
 	}
 	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
@@ -90,11 +90,11 @@ func requestNatTraversalViaServer(target *net.UDPAddr) error {
 
 // performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable.
 func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error {
-	if currentPrivateKey == nil || currentName == "" {
+	if CurrentPrivateKey == nil || CurrentName == "" {
 		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
 	}
 
-	nameBytes := []byte(currentName)
+	nameBytes := []byte(CurrentName)
 	body := make([]byte, 4+len(nameBytes))
 	binary.BigEndian.PutUint32(body[0:4], 0)
 	copy(body[4:], nameBytes)

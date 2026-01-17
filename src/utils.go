@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"bytes"
@@ -9,14 +9,14 @@ import (
 // --- FONCTIONS AUXILIAIRES ---
 
 // logDebug affiche un message seulement si le mode debug est activé
-func logDebug(format string, v ...interface{}) {
-	if debugMode {
+func LogDebug(format string, v ...interface{}) {
+	if DebugMode {
 		fmt.Printf(format, v...)
 	}
 }
 
 // parseCommandLine découpe la ligne de commande en respectant les guillemets
-func parseCommandLine(input string) []string {
+func ParseCommandLine(input string) []string {
 	var args []string
 	var current strings.Builder
 	inQuote := false

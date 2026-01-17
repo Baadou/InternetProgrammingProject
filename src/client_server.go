@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 )
 
 // registerKey envoie la requête PUT pour enregistrer la clé publique
-func registerKey(name string, key []byte) error {
+func RegisterKey(name string, key []byte) error {
 	url := fmt.Sprintf("%s/peers/%s/key", ServerURL, name)
 	req, err := http.NewRequest("PUT", url, bytes.NewBuffer(key))
 	if err != nil {
@@ -32,7 +32,7 @@ func registerKey(name string, key []byte) error {
 }
 
 // getPeerList envoie une requête GET pour obtenir les noms des pairs [cite: 35]
-func getPeerList() ([]string, error) {
+func GetPeerList() ([]string, error) {
 	resp, err := http.Get(ServerURL + "/peers/")
 	if err != nil {
 		return nil, err
@@ -55,7 +55,7 @@ func getPeerList() ([]string, error) {
 }
 
 // getPeerKey récupère la clé brute de 64 octets d'un pair [cite: 42]
-func getPeerKey(name string) ([]byte, error) {
+func GetPeerKey(name string) ([]byte, error) {
 	url := fmt.Sprintf("%s/peers/%s/key", ServerURL, name)
 	resp, err := http.Get(url)
 	if err != nil {
@@ -71,7 +71,7 @@ func getPeerKey(name string) ([]byte, error) {
 }
 
 // getPeerAddresses récupère les adresses IP:Port d'un pair [cite: 45]
-func getPeerAddresses(name string) ([]string, error) {
+func GetPeerAddresses(name string) ([]string, error) {
 	url := fmt.Sprintf("%s/peers/%s/addresses", ServerURL, name)
 	resp, err := http.Get(url)
 	if err != nil {

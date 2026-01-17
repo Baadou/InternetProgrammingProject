@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"crypto/ecdsa"
@@ -10,11 +10,11 @@ import (
 
 // --- FONCTIONS CRYPTO (Annexe A.1) ---
 
-func generatePrivateKey() (*ecdsa.PrivateKey, error) {
+func GeneratePrivateKey() (*ecdsa.PrivateKey, error) {
 	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
 
-func encodePublicKey(key *ecdsa.PublicKey) []byte {
+func EncodePublicKey(key *ecdsa.PublicKey) []byte {
 	formatted := make([]byte, 64)
 	key.X.FillBytes(formatted[:32])
 	key.Y.FillBytes(formatted[32:])

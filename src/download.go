@@ -1,4 +1,4 @@
-package main
+package src
 
 import (
 	"bytes"
@@ -139,9 +139,9 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 
 // --- LISTING DISTANT (CLIENT) ---
 
-// listRemoteFiles récupère le root hash et lance l'affichage distant
-func listRemoteFiles(peerName string) error {
-	addrs, err := getPeerAddresses(peerName)
+// ListRemoteFiles récupère le root hash et lance l'affichage distant
+func ListRemoteFiles(peerName string) error {
+	addrs, err := GetPeerAddresses(peerName)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
@@ -248,10 +248,10 @@ func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) erro
 
 // --- TÉLÉCHARGEMENT (CLIENT) ---
 
-// startDownload orchestre le téléchargement depuis un pair
-func startDownload(peerName, remotePath, destPath string) error {
+// StartDownload orchestre le téléchargement depuis un pair
+func StartDownload(peerName, remotePath, destPath string) error {
 	// 1) Adresse du pair
-	addrs, err := getPeerAddresses(peerName)
+	addrs, err := GetPeerAddresses(peerName)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
