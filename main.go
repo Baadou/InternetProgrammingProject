@@ -28,7 +28,7 @@ func main() {
 
 	// Démarrer l'écoute UDP sur un port aléatoire
 	var err error
-	src.UdpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 0})
+	src.UdpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: nil, Port: 0})
 	if err != nil {
 		fmt.Printf("Erreur démarrage UDP: %v\n", err)
 		return

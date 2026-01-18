@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 )
 
@@ -61,29 +61,64 @@ func encodeSockaddr(a *net.UDPAddr) ([]byte, error) {
 	return b, nil
 }
 
-func isTimeoutErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	// tes erreurs de timeout sont fmt.Errorf("timeout")
-	return strings.Contains(err.Error(), "timeout")
-}
-
 // Envoie NatTraversalRequest (type 4) au serveur, signé, avec l'adresse de B dans le body
+// INTELLIGENCE AJOUTÉE : On choisit l'IP du serveur (v4 ou v6) pour matcher le protocole de la cible.
 func requestNatTraversalViaServer(target *net.UDPAddr) error {
 	if CurrentPrivateKey == nil || CurrentName == "" {
 		return fmt.Errorf("NAT traversal impossible: pas enregistré (register)")
 	}
-	serverAddr, err := net.ResolveUDPAddr("udp", ServerUDPAddr)
+
+	// 1. On récupère le port et l'hôte du serveur
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
 	if err != nil {
 		return err
 	}
+	port, _ := strconv.Atoi(portStr)
+
+	// 2. On récupère TOUTES les IPs du serveur (v4 et v6)
+	serverIPs, err := net.LookupIP(host)
+	if err != nil {
+		return err
+	}
+
+	// 3. On détermine ce qu'on cherche (v4 ou v6 ?) selon la cible
+	targetIsV4 := (target.IP.To4() != nil)
+	var serverAddr *net.UDPAddr
+
+	// 4. On cherche l'IP du serveur qui correspond au protocole de la cible
+	for _, ip := range serverIPs {
+		ipIsV4 := (ip.To4() != nil)
+
+		if targetIsV4 && ipIsV4 {
+			// Cible v4 -> On parle au serveur en v4
+			serverAddr = &net.UDPAddr{IP: ip, Port: port}
+			break
+		}
+		if !targetIsV4 && !ipIsV4 {
+			// Cible v6 -> On parle au serveur en v6 !
+			// C'est ICI que ça corrige le bug de ton collègue.
+			serverAddr = &net.UDPAddr{IP: ip, Port: port}
+			break
+		}
+	}
+
+	if serverAddr == nil {
+		// Fallback: si on n'a pas trouvé de correspondance parfaite (rare), on prend celle par défaut
+		serverAddr, _ = net.ResolveUDPAddr("udp", ServerUDPAddr)
+		LogDebug("[NAT] Pas d'IP serveur correspondante trouvée, fallback sur défaut.\n")
+	} else {
+		LogDebug("[NAT] Cible %s detected. Envoi demande au serveur via %s\n",
+			map[bool]string{true: "IPv4", false: "IPv6"}[targetIsV4],
+			serverAddr.IP.String())
+	}
+
+	// 5. Envoi de la requête
 	body, err := encodeSockaddr(target)
 	if err != nil {
 		return err
 	}
 
-	// Type 4 doit être signé (sujet), et S répond Ok immédiatement (subproto non fiable)
+	// Type 4 doit être signé
 	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
 	return err
 }
@@ -103,74 +138,190 @@ func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error
 	return err
 }
 
-// natTraversalPump envoie des NatTraversalRequest (type 4 vers le serveur) tant que ctx n'est pas annulé.
-// Le protocole est "unreliable" => retries. [file:1]
-func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, every time.Duration) {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+// natTraversalPump envoie des pings en boucle.
+// triggerServer : Si true, on envoie AUSSI la demande au serveur (Type 4).
+//
+//	Si false, on envoie QUE des Pings (Type 0) pour être discret.
+func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, triggerServer bool) {
+	// CONFIGURATION
+	baseDelay := 200 * time.Millisecond
+	maxDelay := 3 * time.Second
+	currentDelay := baseDelay
 
-	// Un premier envoi immédiat (sinon on attend "every" avant le 1er punch)
-	_ = requestNatTraversalViaServer(targetAddr)
+	// 1. Si on est le "Master" de la connexion (triggerServer=true), on réveille le serveur
+	if triggerServer {
+		go func() {
+			_ = requestNatTraversalViaServer(targetAddr)
+		}()
+	}
 
+	// 2. Dans tous les cas, on bombarde de Pings (pour ouvrir le port localement)
+	sendPingToPeer(targetAddr)
+
+	// 3. Boucle Exponentielle
 	for {
+		timer := time.NewTimer(currentDelay)
+
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			_ = requestNatTraversalViaServer(targetAddr)
+
+		case <-timer.C:
+			// Action : On Ping pour percer le NAT (Tout le monde le fait)
+			sendPingToPeer(targetAddr)
+
+			// Rappel serveur (Seulement si on est autorisé à le faire)
+			if triggerServer && currentDelay > 500*time.Millisecond {
+				go func() {
+					_ = requestNatTraversalViaServer(targetAddr)
+				}()
+			}
+
+			// Calcul délai exponentiel
+			currentDelay = currentDelay * 2
+			if currentDelay > maxDelay {
+				currentDelay = maxDelay
+			}
 		}
 	}
 }
 
-// handshakeOption3Clean :
-// - Lance en parallèle un "pump" NAT traversal (punch périodique)
-// - Tente plusieurs handshakes directs courts
-// - Stoppe automatiquement le pump dès succès (cancel)
-func handshakeWithParallelNatTraversal(targetAddr *net.UDPAddr) error {
-	// Budget global (évite de boucler trop longtemps)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+// handshakeWithParallelNatTraversal modifiée pour accepter un booléen "useServer"
+func handshakeWithParallelNatTraversal(parentCtx context.Context, targetAddr *net.UDPAddr, useServer bool) error {
+	ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 	defer cancel()
 
-	// Pump NAT traversal toutes les 700ms tant que pas connecté
-	go natTraversalPump(ctx, targetAddr, 700*time.Millisecond)
+	// On lance le Pump avec l'option serveur activée ou désactivée
+	go natTraversalPump(ctx, targetAddr, useServer)
 
 	// Tentatives handshake (direct) : courtes et progressives
-	// Idée: le NAT punch peut rendre la tentative 2/3 effective sans attendre 15s. [file:4]
-	timeouts := []time.Duration{1500 * time.Millisecond, 2500 * time.Millisecond, 4 * time.Second}
+	timeouts := []time.Duration{
+		100 * time.Millisecond,
+		1000 * time.Millisecond,
+		2000 * time.Millisecond,
+		4000 * time.Millisecond,
+	}
 
 	var lastErr error
 	for _, t := range timeouts {
 		select {
 		case <-ctx.Done():
-			if lastErr != nil {
-				return lastErr
+			if parentCtx.Err() != nil {
+				return fmt.Errorf("connexion annulée (réussie ailleurs)")
 			}
 			return fmt.Errorf("handshake timeout")
 		default:
 		}
 
 		if err := performHandshakeWithTimeout(targetAddr, t); err == nil {
-			// Succès: stoppe le pump NAT traversal
-			cancel()
 			return nil
 		} else {
 			lastErr = err
 		}
 	}
-
-	// Attendre encore un peu tant que le budget global n'est pas dépassé,
-	// avec une dernière tentative "moyenne" (utile sur 5G).
-	select {
-	case <-ctx.Done():
-		return lastErr
-	case <-time.After(800 * time.Millisecond):
-	}
-
-	if err := performHandshakeWithTimeout(targetAddr, 4*time.Second); err == nil {
-		cancel()
-		return nil
-	} else {
-		lastErr = err
-	}
 	return lastErr
+}
+
+// ConnectToAny tente de se connecter à TOUTES les adresses en parallèle.
+// Solution "Ping Silence" : On ping tout le monde, mais on n'appelle le serveur qu'une fois.
+func ConnectToAny(targets []*net.UDPAddr) (*net.UDPAddr, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("aucune adresse cible")
+	}
+
+	// 1. DÉTECTION ET TRI
+	localAddr := UdpConn.LocalAddr().(*net.UDPAddr)
+	amIStrictlyV4 := (localAddr.IP.To4() != nil && localAddr.IP.To16() == nil)
+
+	var v4Targets []*net.UDPAddr
+	var v6Targets []*net.UDPAddr
+
+	for _, t := range targets {
+		if t.IP.To4() != nil {
+			v4Targets = append(v4Targets, t)
+		} else {
+			v6Targets = append(v6Targets, t)
+		}
+	}
+
+	// 2. STRATÉGIE DE CONNEXION
+
+	// --- PHASE 1 : Essai IPv6 (Si on est compatible) ---
+	if !amIStrictlyV4 && len(v6Targets) > 0 {
+		fmt.Printf("[Phase 1] Tentative prioritaire IPv6 (%d adresses)...\n", len(v6Targets))
+
+		// On tente l'IPv6 avec un timeout court (2.5s) pour ne pas bloquer trop longtemps si ça ne marche pas
+		winner, err := runRace(v6Targets, 2500*time.Millisecond)
+		if err == nil {
+			fmt.Println("✅ Succès en IPv6 !")
+			return winner, nil
+		}
+		fmt.Printf("⚠️ Échec IPv6 (%v). Passage au Plan B...\n", err)
+	}
+
+	// --- PHASE 2 : Essai IPv4 (Repli) ---
+	if len(v4Targets) > 0 {
+		fmt.Printf("[Phase 2] Tentative de repli IPv4 (%d adresses)...\n", len(v4Targets))
+		winner, err := runRace(v4Targets, 6*time.Second) // Timeout plus long pour le v4 (souvent plus lent)
+		if err == nil {
+			fmt.Println("✅ Succès en IPv4 !")
+			return winner, nil
+		}
+		return nil, fmt.Errorf("échec IPv4 après repli: %v", err)
+	}
+
+	return nil, fmt.Errorf("aucune connexion possible (ni v6, ni v4)")
+}
+
+// runRace lance la course sur une liste spécifique d'adresses avec un timeout donné
+func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, error) {
+	winnerCh := make(chan *net.UDPAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(len(candidates))
+
+	// On ne trigger le serveur que pour la PREMIÈRE adresse de la liste (pour ne pas spammer)
+	requestSent := false
+
+	for _, addr := range candidates {
+		triggerServer := false
+		if !requestSent {
+			triggerServer = true
+			requestSent = true
+		}
+
+		go func(target *net.UDPAddr, useServer bool) {
+			defer wg.Done()
+
+			// On appelle le handshake
+			// Note: on passe 'ctx' qui contient le timeout de cette phase
+			err := handshakeWithParallelNatTraversal(ctx, target, useServer)
+
+			if err == nil {
+				select {
+				case winnerCh <- target:
+				case <-ctx.Done():
+				}
+			}
+		}(addr, triggerServer)
+	}
+
+	// Fermeture propre
+	go func() {
+		wg.Wait()
+		close(winnerCh)
+	}()
+
+	select {
+	case winner, ok := <-winnerCh:
+		if !ok {
+			return nil, fmt.Errorf("tous les candidats ont échoué")
+		}
+		return winner, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("timeout de la phase")
+	}
 }

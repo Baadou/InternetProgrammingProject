@@ -371,6 +371,10 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 		fmt.Printf("Envoi Hello vers %s\n", addr.String())
 	}
 
+	if msgType == 0 { // Ping
+		fmt.Printf(">> Envoi Ping vers %s\n", addr.String())
+	}
+
 	if _, err := UdpConn.WriteToUDP(buf, addr); err != nil {
 		LogDebug("[DEBUG] sendPacket: WriteToUDP error: %v\n", err)
 		return err

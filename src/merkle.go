@@ -208,9 +208,12 @@ func PrintMerkleTree(hash []byte, indent string) {
 		}
 	case 3: // BigDirectory
 		for i := 0; i < len(content); i += 32 {
+			page := 1 // Compteur pour voir les pages
 			if i+32 > len(content) {
 				break
 			}
+			fmt.Printf("cut\n", indent, page)
+			page++
 			PrintMerkleTree(content[i:i+32], indent)
 		}
 	}

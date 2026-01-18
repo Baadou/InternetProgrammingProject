@@ -10,10 +10,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // downloadBigNodeParallel télécharge les enfants d'un nœud Big en parallèle (Sliding Window + Congestion Control)
-func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) error {
+func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, f *os.File) error {
 	cc := getCC(addr.String())
 
 	// Découpage des hashs enfants
@@ -33,7 +34,6 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 	// Gestion de la fenêtre glissante
 	inflight := 0
 	nextToSend := 0
-
 	cond := sync.NewCond(&sync.Mutex{})
 
 	// Goroutine "Sender"
@@ -65,19 +65,16 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 			cond.L.Unlock()
 
 			go func(i int, h []byte) {
-				// Téléchargement (Chunk ou structure Big)
 				data, err := requestData(addr, 3, h, false)
 
 				cc.mu.Lock()
 				if err == nil {
-					// ACK : Additive Increase / Slow Start
 					if cc.cwnd < cc.ssthresh {
 						cc.cwnd += 1.0
 					} else {
 						cc.cwnd += 1.0 / cc.cwnd
 					}
 				} else {
-					// Timeout : Multiplicative Decrease
 					cc.ssthresh = math.Max(cc.cwnd/2.0, 1.0)
 					cc.cwnd = 1.0
 				}
@@ -93,14 +90,14 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 		}
 	}()
 
-	// Boucle "Receiver" (Thread principal) : Réordonnancement et écriture
+	// Boucle "Receiver" : Réordonnancement et écriture SÉQUENTIELLE
 	buffer := make(map[int][]byte)
 	nextToProcess := 0
 
 	for nextToProcess < total {
 		res := <-resCh
 		if res.err != nil {
-			return res.err // Arrêt brutal en cas d'erreur (simplification)
+			return res.err
 		}
 		buffer[res.idx] = res.data
 
@@ -112,21 +109,18 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 			}
 			delete(buffer, nextToProcess)
 
-			// Analyse du type pour écriture
 			if len(data) > 0 {
 				nodeType := data[0]
 				switch nodeType {
 				case 0: // Chunk
-					// On ouvre en Append car c'est une écriture séquentielle gérée par le Receiver
-					f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-					if err != nil {
-						return err
+					// Écriture directe dans le fichier déjà ouvert
+					// Pas besoin de Seek car on écrit séquentiellement (0, 1, 2...)
+					if _, err := f.Write(data[1:]); err != nil {
+						return fmt.Errorf("erreur écriture fichier: %v", err)
 					}
-					f.Write(data[1:])
-					f.Close()
 				case 2: // Big (Récursif)
-					// Pour un Big imbriqué, on doit relancer la logique (séquentielle ici pour l'écriture)
-					if err := downloadBigNodeParallel(addr, data[1:], path); err != nil {
+					// On passe le MÊME descripteur de fichier à la récursion
+					if err := downloadBigNodeParallel(addr, data[1:], f); err != nil {
 						return err
 					}
 				}
@@ -140,16 +134,13 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, path string) err
 // --- LISTING DISTANT (CLIENT) ---
 
 // ListRemoteFiles récupère le root hash et lance l'affichage distant
+// ListRemoteFiles récupère le root hash et lance l'affichage distant
 func ListRemoteFiles(peerName string) error {
 	addrs, err := GetPeerAddresses(peerName)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
 
-	var targetAddr *net.UDPAddr
-	var lastErr error
-
-	// Résoudre et trier les adresses pour privilégier IPv4
 	var targets []*net.UDPAddr
 	for _, addrStr := range addrs {
 		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
@@ -160,19 +151,22 @@ func ListRemoteFiles(peerName string) error {
 		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
 	})
 
-	for _, resolved := range targets {
-		fmt.Printf("Tentative de connexion vers %s...\n", resolved)
-		if err := handshakeWithParallelNatTraversal(resolved); err == nil {
-			targetAddr = resolved
-			break
-		}
-		lastErr = err
-	}
-	if targetAddr == nil {
-		return fmt.Errorf("échec de connexion (toutes les adresses ont échoué): %v", lastErr)
+	// 1. Connexion
+	targetAddr, err := ConnectToAny(targets)
+	if err != nil {
+		return err
 	}
 
-	// Demander le Root Hash
+	// --- STABILISATION ---
+	// On active le keepalive même pour un ls, au cas où ça dure longtemps
+	k := addrKey(targetAddr)
+	ensurePeerKeepAlive(targetAddr)
+	defer stopPeerKeepAliveByKey(k)
+
+	time.Sleep(500 * time.Millisecond) // Pause anti-race condition
+	// ---------------------
+
+	// 2. Root Hash
 	rootHash, err := requestData(targetAddr, 2, nil, false)
 	if err != nil {
 		return fmt.Errorf("échec RootRequest: %v", err)
@@ -249,17 +243,15 @@ func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) erro
 // --- TÉLÉCHARGEMENT (CLIENT) ---
 
 // StartDownload orchestre le téléchargement depuis un pair
+// StartDownload orchestre le téléchargement depuis un pair
 func StartDownload(peerName, remotePath, destPath string) error {
-	// 1) Adresse du pair
+	// 1) Récupérer les adresses
 	addrs, err := GetPeerAddresses(peerName)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
 	}
 
-	var targetAddr *net.UDPAddr
-	var lastErr error
-
-	// Résoudre et trier les adresses pour privilégier IPv4
+	// Préparation des cibles
 	var targets []*net.UDPAddr
 	for _, addrStr := range addrs {
 		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
@@ -270,18 +262,27 @@ func StartDownload(peerName, remotePath, destPath string) error {
 		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
 	})
 
-	for _, resolved := range targets {
-		fmt.Printf("Tentative de connexion vers %s...\n", resolved)
-		if err := handshakeWithParallelNatTraversal(resolved); err == nil {
-			targetAddr = resolved
-			break
-		}
-		lastErr = err
+	// --- ÉTAPE 1 : CONNEXION (La Course) ---
+	fmt.Printf("Tentative de connexion à %s (sur %d adresses)...\n", peerName, len(targets))
+	targetAddr, err := ConnectToAny(targets)
+	if err != nil {
+		return err
 	}
-	if targetAddr == nil {
-		return fmt.Errorf("échec de connexion (toutes les adresses ont échoué): %v", lastErr)
-	}
+	fmt.Printf("✅ Connexion établie avec %s sur %s\n", peerName, targetAddr.String())
+
+	// --- CORRECTION "RACE CONDITION" ---
+	// 1. On lance le KeepAlive tout de suite pour garder le NAT ouvert
 	k := addrKey(targetAddr)
+	ensurePeerKeepAlive(targetAddr)
+	defer stopPeerKeepAliveByKey(k)
+
+	// 2. PAUSE DE STABILISATION (Le "Deux Temps")
+	// On laisse 500ms au pair pour finir de traiter le Handshake avant de demander des données.
+	fmt.Println("Stabilisation de la connexion...")
+	time.Sleep(500 * time.Millisecond)
+	// -----------------------------------
+
+	// --- ÉTAPE 2 : TÉLÉCHARGEMENT ---
 
 	// 3) Root hash
 	fmt.Println("Demande du Root Hash...")
@@ -304,20 +305,17 @@ func StartDownload(peerName, remotePath, destPath string) error {
 		fmt.Printf("Hash trouvé pour '%s' : %x\n", remotePath, targetHash)
 	}
 
-	// 5) keepalive UNIQUEMENT pendant le transfert
-	ensurePeerKeepAlive(targetAddr)
-	defer stopPeerKeepAliveByKey(k)
-
-	// 6) Téléchargement
+	// 5) Lancer le téléchargement récursif
 	if err := downloadNode(targetAddr, targetHash, destPath); err != nil {
 		return err
 	}
+
+	fmt.Println()
 	return nil
 }
 
 // downloadNode télécharge un nœud (Datum), analyse son type et agit en conséquence
 func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
-	// Demander le Datum (Type 3)
 	data, err := requestData(addr, 3, hash, false)
 	if err != nil {
 		return err
@@ -331,9 +329,7 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 	content := data[1:]
 
 	switch nodeType {
-	case 0: // Chunk (Fichier)
-		// Si c'est un fichier simple (pas un BigNode), on l'écrase pour éviter l'append infini
-		// Note: Si ce Chunk fait partie d'un BigNode, c'est downloadBigNodeParallel qui gère l'écriture
+	case 0: // Chunk (Petit Fichier)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		if err != nil {
 			return err
@@ -347,47 +343,53 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 		if err != nil {
 			return err
 		}
-		// Le contenu est une suite de (Nom 32o + Hash 32o)
 		entrySize := 64
 		if len(content)%entrySize != 0 {
-			return fmt.Errorf("répertoire corrompu")
+			return fmt.Errorf("répertoire corrompu (taille %d non multiple de 64)", len(content))
 		}
 		for i := 0; i < len(content); i += entrySize {
 			nameBytes := content[i : i+32]
 			childHash := content[i+32 : i+64]
 
-			// Nettoyer le nom (enlever les bytes nuls)
-			name := filepath.Base(string(bytes.TrimRight(nameBytes, "\x00"))) // Sécurité: filepath.Base
-			childPath := filepath.Join(path, name)
+			// Nettoyage du nom
+			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			// Sécurité basique
+			name = filepath.Base(name)
 
-			// Récursion
+			if name == "" || name == "." {
+				continue
+			}
+
+			childPath := filepath.Join(path, name)
 			if err := downloadNode(addr, childHash, childPath); err != nil {
 				fmt.Printf("Erreur téléchargement %s: %v\n", name, err)
 			}
 		}
 
-	case 2: // Big (Fichier fragmenté)
-		// Contient une liste de hashs (enfants Chunk ou Big)
-		// On doit s'assurer que le fichier est vide/créé avant de commencer
-		// (Dans une implémentation robuste, on gérerait mieux l'ouverture)
+	case 2: // Big File (Gros Fichier)
 		if len(content)%32 != 0 {
 			return fmt.Errorf("nœud Big corrompu")
 		}
-		// Pour un BigNode racine, on doit s'assurer que le fichier est vide au départ
-		// On le tronque ici avant de lancer le téléchargement parallèle qui fera des Append
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err == nil {
-			f.Close()
-		}
-		return downloadBigNodeParallel(addr, content, path)
 
-	case 3: // BigDirectory
-		// Contient une liste de hashs (enfants Directory ou BigDirectory)
+		// ON OUVRE LE FICHIER UNE SEULE FOIS ICI
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			return err
+		}
+		// On s'assure qu'il sera fermé à la fin du téléchargement complet
+		defer f.Close()
+
+		// On lance le téléchargement parallèle en lui passant le fichier ouvert
+		return downloadBigNodeParallel(addr, content, f)
+
+	case 3: // BigDirectory (Gros Dossier)
 		if len(content)%32 != 0 {
 			return fmt.Errorf("nœud BigDirectory corrompu")
 		}
+		// Un BigDirectory est juste une suite de sous-arbres qui partagent le MÊME path
 		for i := 0; i < len(content); i += 32 {
 			childHash := content[i : i+32]
+			// Récursion simple : on continue de remplir le même dossier
 			if err := downloadNode(addr, childHash, path); err != nil {
 				return err
 			}
