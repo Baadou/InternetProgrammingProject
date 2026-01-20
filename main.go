@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/ecdsa"
+	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -231,6 +232,38 @@ func main() {
 		case "exit", "quit":
 			fmt.Println("👋  Arrêt du client. À bientôt !")
 			return
+		case "connect":
+			if len(parts) < 2 {
+				fmt.Println("❌ Usage: connect <IP:Port>")
+				continue
+			}
+			addrStr := parts[1]
+			addr, err := net.ResolveUDPAddr("udp", addrStr)
+			if err != nil {
+				fmt.Printf("❌ Adresse invalide: %v\n", err)
+				continue
+			}
+
+			fmt.Printf("🔌 Connexion manuelle à %s...\n", addr.String())
+
+			// On envoie un Ping pour "réveiller" la connexion et l'ajouter aux voisins
+			// Tu peux utiliser une fonction exportée ou recréer un petit paquet ping
+			// Ici on suppose que tu as accès à sendPacket ou équivalent, sinon :
+
+			// Envoi d'un Ping (Type 0, ID random)
+			pingBuf := make([]byte, 7)
+			// ID random (bytes 0-3)
+			rand.Read(pingBuf[0:4])
+			pingBuf[4] = 0 // Type Ping
+			// Length 0 (bytes 5-6)
+
+			src.UdpConn.WriteToUDP(pingBuf, addr)
+
+			// IMPORTANT : On force l'ajout dans le KeepAlive pour qu'il soit considéré comme "Voisin Actif"
+			// (Il faudra peut-être exposer EnsurePeerKeepAlive dans src si ce n'est pas le cas)
+			src.EnsurePeerKeepAlive(addr)
+
+			fmt.Println("✅ Ping envoyé et KeepAlive activé.")
 		default:
 			fmt.Println("❓  Commande inconnue. Tapez 'help'.")
 		}

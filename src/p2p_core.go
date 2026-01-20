@@ -654,7 +654,7 @@ func sendPingToPeer(addr *net.UDPAddr) {
 	sendPacket(addr, 0, id, nil, false)
 }
 
-func ensurePeerKeepAlive(addr *net.UDPAddr) {
+func EnsurePeerKeepAlive(addr *net.UDPAddr) {
 	k := addrKey(addr)
 	if k == "" {
 		return

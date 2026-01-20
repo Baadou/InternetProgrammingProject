@@ -160,7 +160,7 @@ func ListRemoteFiles(peerName string) error {
 	// --- STABILISATION ---
 	// On active le keepalive même pour un ls, au cas où ça dure longtemps
 	k := addrKey(targetAddr)
-	ensurePeerKeepAlive(targetAddr)
+	EnsurePeerKeepAlive(targetAddr)
 	defer stopPeerKeepAliveByKey(k)
 
 	time.Sleep(500 * time.Millisecond) // Pause anti-race condition
@@ -273,7 +273,7 @@ func StartDownload(peerName, remotePath, destPath string) error {
 	// --- CORRECTION "RACE CONDITION" ---
 	// 1. On lance le KeepAlive tout de suite pour garder le NAT ouvert
 	k := addrKey(targetAddr)
-	ensurePeerKeepAlive(targetAddr)
+	EnsurePeerKeepAlive(targetAddr)
 	defer stopPeerKeepAliveByKey(k)
 
 	// 2. PAUSE DE STABILISATION (Le "Deux Temps")
