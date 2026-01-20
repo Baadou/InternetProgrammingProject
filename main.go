@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"crypto/ecdsa"
-	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -244,26 +243,14 @@ func main() {
 				continue
 			}
 
-			fmt.Printf("🔌 Connexion manuelle à %s...\n", addr.String())
+			// 1. On envoie un HELLO (pour échanger les clés et les extensions Relais)
+			src.SendHelloToAddr(addr)
 
-			// On envoie un Ping pour "réveiller" la connexion et l'ajouter aux voisins
-			// Tu peux utiliser une fonction exportée ou recréer un petit paquet ping
-			// Ici on suppose que tu as accès à sendPacket ou équivalent, sinon :
-
-			// Envoi d'un Ping (Type 0, ID random)
-			pingBuf := make([]byte, 7)
-			// ID random (bytes 0-3)
-			rand.Read(pingBuf[0:4])
-			pingBuf[4] = 0 // Type Ping
-			// Length 0 (bytes 5-6)
-
-			src.UdpConn.WriteToUDP(pingBuf, addr)
-
-			// IMPORTANT : On force l'ajout dans le KeepAlive pour qu'il soit considéré comme "Voisin Actif"
-			// (Il faudra peut-être exposer EnsurePeerKeepAlive dans src si ce n'est pas le cas)
+			// 2. On lance le KeepAlive pour garder ce pair comme "Voisin Actif"
 			src.EnsurePeerKeepAlive(addr)
 
-			fmt.Println("✅ Ping envoyé et KeepAlive activé.")
+			fmt.Printf("✅ Connexion persistante activée vers %s.\n", addr.String())
+			fmt.Println("   (Attendez quelques secondes que le pair réponde 'HelloReply' pour voir s'il est Relais)")
 		default:
 			fmt.Println("❓  Commande inconnue. Tapez 'help'.")
 		}

@@ -315,9 +315,11 @@ func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, er
 				// 2. Envoyer la demande de relais à chaque voisin
 				for _, neighbor := range activeNeighbors {
 					// On ne demande pas au serveur (si présent dans la liste), ni à la cible elle-même
-					if neighbor.String() != ServerUDPAddr && neighbor.String() != target.String() {
+					neighborName, known := peerNameForAddr(neighbor)
+
+					// Si on le connait ET qu'il a dit "Je suis un relais" (Bit 0 à 1)
+					if known && IsPeerRelay(neighborName) {
 						go func(relay *net.UDPAddr) {
-							// On appelle ta nouvelle fonction (ajoutée en bas de nat.go)
 							_ = requestNatTraversalViaPeer(target, relay)
 						}(neighbor)
 					}

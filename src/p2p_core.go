@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,28 @@ func SendHelloToServer(name string, key *ecdsa.PrivateKey) {
 		} else {
 			fmt.Printf("Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
 		}
+	}
+}
+
+// SendHelloToAddr envoie un Hello manuel à une IP spécifique (pour la commande connect)
+func SendHelloToAddr(addr *net.UDPAddr) {
+	if CurrentPrivateKey == nil || CurrentName == "" {
+		fmt.Println("❌ Vous devez faire 'register' avant de vous connecter.")
+		return
+	}
+
+	// On génère un ID aléatoire
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	// On crée le paquet Hello (Type 1)
+	// makeHelloPacket mettra automatiquement les Extensions à 1 si on a modifié le code précédemment
+	packet := makeHelloPacket(1, CurrentName, CurrentPrivateKey, id)
+
+	fmt.Printf("👋 Envoi Hello manuel vers %s...\n", addr.String())
+	if _, err := UdpConn.WriteToUDP(packet, addr); err != nil {
+		fmt.Printf("❌ Erreur envoi: %v\n", err)
 	}
 }
 
@@ -96,6 +119,19 @@ func HandleUDP() {
 					rp.signed = true
 					rp.signature = append([]byte(nil), buf[7+msgLen:7+msgLen+64]...)
 				}
+
+				if msgType == 130 && n >= int(7+msgLen) {
+					// HelloReply body = Extensions(4) + Name...
+					if msgLen >= 4 {
+						ext := binary.BigEndian.Uint32(buf[7:11])
+						nameBytes := buf[11 : 7+msgLen] // Attention aux limites
+						name := string(bytes.TrimRight(nameBytes, "\x00"))
+
+						setRelayStatus(name, ext)
+						// Pas besoin de log ici, c'est juste pour update la map
+					}
+				}
+				// -----------------------------------------------
 
 				select {
 				case ch <- rp:
@@ -292,6 +328,9 @@ func HandleUDP() {
 
 			// Body = Extensions(4) + Name(...)
 			body := buf[7 : 7+msgLen]
+
+			// --- AJOUT : Lecture des Extensions ---
+			extensions := binary.BigEndian.Uint32(body[0:4]) // Les 4 premiers octets du body
 			senderName, err := parseHelloNameFromBody(body)
 			if err != nil || senderName == "" {
 				LogDebug("[DEBUG] Hello drop: nom invalide\n")
@@ -323,6 +362,10 @@ func HandleUDP() {
 
 			// Signature OK => apprendre l'association
 			rememberPeerNameForAddr(addr, senderName)
+
+			// --- AJOUT : Enregistrement du statut Relais ---
+			setRelayStatus(senderName, extensions)
+			LogDebug("[Info] Pair %s : Relais = %v\n", senderName, IsPeerRelay(senderName))
 
 			// Répondre HelloReply (130) signé
 			if CurrentPrivateKey == nil || CurrentName == "" {
@@ -363,7 +406,7 @@ func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint3
 
 	// 2. Body
 	// Extensions (32 bits) commence à l'offset 7 sur le réseau
-	binary.BigEndian.PutUint32(buf[7:11], 1)
+	binary.BigEndian.PutUint32(buf[7:11], 1) //extansions
 	// Name
 	copy(buf[11:], nameBytes)
 
@@ -729,4 +772,25 @@ func stopPeerKeepAliveByKey(k string) {
 		close(ch)
 	}
 	peerKeepAliveMutex.Unlock()
+}
+
+var (
+	peerRelayStatus = make(map[string]bool) // Stocke si un pair est un relais
+	relayMutex      sync.RWMutex
+)
+
+// IsPeerRelay renvoie true si le pair a annoncé être un relais (Bit 0 à 1)
+func IsPeerRelay(name string) bool {
+	relayMutex.RLock()
+	defer relayMutex.RUnlock()
+	return peerRelayStatus[name]
+}
+
+// setRelayStatus met à jour le statut quand on reçoit un Hello
+func setRelayStatus(name string, extensions uint32) {
+	relayMutex.Lock()
+	defer relayMutex.Unlock()
+	// Vérifie si le bit de droite (0) est à 1
+	isRelay := (extensions & 1) == 1
+	peerRelayStatus[name] = isRelay
 }
