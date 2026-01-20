@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // --- MERKLE TREE & INDEXATION ---
@@ -24,7 +25,7 @@ func storeNode(data []byte) []byte {
 	return hash
 }
 
-// indexDirectory lance l'indexation récursive
+// IndexDirectory lance l'indexation récursive
 func IndexDirectory(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -168,13 +169,83 @@ func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
 	return buildMerkleTree(nextLevelHashes, nodeType)
 }
 
-// printMerkleTree affiche récursivement la structure du dossier partagé
-func PrintMerkleTree(hash []byte, indent string) {
+// --- UTILITAIRES D'AFFICHAGE (Visualisation Arborescente) ---
+
+// formatBytes convertit une taille en octets en string lisible (KB, MB)
+func formatBytes(size int64) string {
+	const unit = 1024
+	if size < unit {
+		return fmt.Sprintf("%d B", size)
+	}
+	div, exp := int64(unit), 0
+	for n := size / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(size)/float64(div), "KMGTPE"[exp])
+}
+
+// calculateSize parcourt l'arbre pour calculer la taille totale
+func calculateSize(hash []byte) int64 {
 	dbMutex.RLock()
 	data, exists := database[string(hash)]
 	dbMutex.RUnlock()
 
 	if !exists || len(data) == 0 {
+		return 0
+	}
+	nodeType := data[0]
+	content := data[1:]
+
+	switch nodeType {
+	case 0: // Chunk
+		return int64(len(content))
+	case 2: // BigFile
+		var totalSize int64
+		for i := 0; i < len(content); i += 32 {
+			if i+32 > len(content) {
+				break
+			}
+			totalSize += calculateSize(content[i : i+32])
+		}
+		return totalSize
+	default:
+		return 0
+	}
+}
+
+// getIconForName choisit une icône selon l'extension
+func getIconForName(name string, isDir bool) string {
+	if isDir {
+		return "📂"
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp":
+		return "🖼️ "
+	case ".mp4", ".mkv", ".webm", ".avi", ".mov":
+		return "🎬"
+	case ".mp3", ".wav", ".flac", ".ogg":
+		return "🎵"
+	case ".txt", ".md", ".go", ".c", ".py", ".js", ".html":
+		return "📄"
+	case ".zip", ".rar", ".tar", ".gz", ".7z":
+		return "📦"
+	case ".pdf", ".doc", ".docx":
+		return "📑"
+	default:
+		return "📃"
+	}
+}
+
+// PrintMerkleTree affiche l'arbre avec des traits de liaison (Style "tree")
+func PrintMerkleTree(hash []byte, prefix string) {
+	dbMutex.RLock()
+	data, exists := database[string(hash)]
+	dbMutex.RUnlock()
+
+	if !exists || len(data) == 0 {
+		fmt.Printf("%s[!] Hash introuvable: %x\n", prefix, hash)
 		return
 	}
 
@@ -182,8 +253,15 @@ func PrintMerkleTree(hash []byte, indent string) {
 	content := data[1:]
 
 	switch nodeType {
-	case 1: // Directory
-		entrySize := 64
+	case 1: // Directory (Dossier logique)
+		// 1. D'abord, on récupère TOUTES les entrées pour savoir qui est la dernière
+		type NodeEntry struct {
+			name string
+			hash []byte
+		}
+		var entries []NodeEntry
+
+		entrySize := 64 // 32 bytes Name + 32 bytes Hash
 		for i := 0; i < len(content); i += entrySize {
 			if i+entrySize > len(content) {
 				break
@@ -191,30 +269,74 @@ func PrintMerkleTree(hash []byte, indent string) {
 			nameBytes := content[i : i+32]
 			childHash := content[i+32 : i+64]
 			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			entries = append(entries, NodeEntry{name: name, hash: childHash})
+		}
 
-			fmt.Printf("%s- %s", indent, name)
+		// 2. On itère sur les entrées en dessinant l'arbre
+		for i, entry := range entries {
+			isLast := (i == len(entries)-1) // Est-ce le dernier élément de la liste ?
 
-			// Vérifier si l'enfant est un dossier pour l'affichage
+			// Déterminer les traits graphiques
+			connector := "├── "
+			childPrefix := "│   "
+			if isLast {
+				connector = "└── "
+				childPrefix = "    "
+			}
+
+			// Analyse de l'enfant (Type, Taille, Icone)
 			dbMutex.RLock()
-			childData, childExists := database[string(childHash)]
+			childData, childExists := database[string(entry.hash)]
 			dbMutex.RUnlock()
 
-			if childExists && len(childData) > 0 && (childData[0] == 1 || childData[0] == 3) {
-				fmt.Println("/")
-				PrintMerkleTree(childHash, indent+"  ")
-			} else {
-				fmt.Println("")
+			typeLabel := ""
+			sizeLabel := ""
+			icon := "❓"
+			isDir := false
+
+			if childExists && len(childData) > 0 {
+				switch childData[0] {
+				case 0: // Chunk (Fichier simple)
+					// typeLabel = "\033[32m[F]\033[0m" // Optionnel: Trop chargé avec les traits ?
+					icon = getIconForName(entry.name, false)
+					sz := int64(len(childData) - 1)
+					sizeLabel = fmt.Sprintf("\033[90m(%s)\033[0m", formatBytes(sz)) // Gris
+				case 2: // BigFile
+					typeLabel = "\033[36m[BIG]\033[0m"
+					icon = getIconForName(entry.name, false)
+					sz := calculateSize(entry.hash)
+					sizeLabel = fmt.Sprintf("\033[90m(%s)\033[0m", formatBytes(sz))
+				case 1: // Directory
+					// typeLabel = "\033[34m[DIR]\033[0m"
+					icon = getIconForName(entry.name, true)
+					isDir = true
+				case 3: // BigDirectory
+					typeLabel = "\033[35m[BIG-DIR]\033[0m"
+					icon = "🗃️ "
+					isDir = true
+				}
+			}
+
+			// Affichage de la ligne courante
+			// prefix : indentation héritée des parents (ex: "│   │   ")
+			// connector : la branche actuelle (ex: "├── ")
+			fmt.Printf("%s%s%s %s %s %s\n", prefix, connector, icon, entry.name, typeLabel, sizeLabel)
+
+			// Récursion
+			if isDir {
+				// On passe le nouveau préfixe aux enfants
+				PrintMerkleTree(entry.hash, prefix+childPrefix)
 			}
 		}
-	case 3: // BigDirectory
+
+	case 3: // BigDirectory (Découpage technique)
+		// Pour un BigDirectory, c'est transparent : on continue avec le même préfixe
+		// car visuellement on veut que ça ressemble à une seule longue liste.
 		for i := 0; i < len(content); i += 32 {
-			page := 1 // Compteur pour voir les pages
 			if i+32 > len(content) {
 				break
 			}
-			fmt.Printf("cut\n", indent, page)
-			page++
-			PrintMerkleTree(content[i:i+32], indent)
+			PrintMerkleTree(content[i:i+32], prefix)
 		}
 	}
 }

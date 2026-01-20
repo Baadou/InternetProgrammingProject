@@ -154,6 +154,53 @@ func HandleUDP() {
 			continue
 		}
 
+		// Type 4 : NatTraversalRequest (EXTENSION RELAIS)
+		// Le message contient l'adresse de la CIBLE (B).
+		// Nous (C) devons prévenir B que l'EXPÉDITEUR (A) veut lui parler.
+		if msgType == 4 {
+			// 1. Parsing de la CIBLE (B) contenue dans le corps du message
+			// Le body est structuré ainsi : [IP (4 ou 16 octets)] [Port (2 octets)]
+			if msgLen < 6 {
+				LogDebug("[Relais] Drop Type 4: trop court\n")
+				continue
+			}
+
+			// Extraction manuelle (comme tu fais ailleurs)
+			targetIPBytes := buf[7 : 7+msgLen-2]
+			targetPort := binary.BigEndian.Uint16(buf[7+msgLen-2 : 7+msgLen])
+
+			// Reconstruction de l'adresse de B
+			// Note: on copie les bytes pour éviter les soucis de buffer
+			targetIP := make(net.IP, len(targetIPBytes))
+			copy(targetIP, targetIPBytes)
+			targetAddr := &net.UDPAddr{IP: targetIP, Port: int(targetPort)}
+
+			LogDebug("[Relais] 📡 Demande reçue de %s pour contacter %s\n", addr.String(), targetAddr.String())
+
+			// 2. Préparation du message pour B (Type 5)
+			// Ce message doit contenir l'adresse de l'EXPÉDITEUR (A = addr)
+			// pour que B sache qui pinguer.
+
+			senderIP := addr.IP
+			// Si c'est une IPv4 mappée en IPv6 (::ffff:1.2.3.4), on peut vouloir la nettoyer ou laisser tel quel.
+			// Pour faire simple, on envoie tel quel.
+
+			responseBody := make([]byte, len(senderIP)+2)
+			copy(responseBody[:len(senderIP)], senderIP)
+			binary.BigEndian.PutUint16(responseBody[len(senderIP):], uint16(addr.Port))
+
+			// 3. Envoi du Type 5 à B
+			// "sendPacket" gère la signature avec TA clé privée (CurrentPrivateKey).
+			// C'est important : B va vérifier TA signature pour accepter le message.
+			err := sendPacket(targetAddr, 5, id, responseBody, true) // true = signé
+			if err != nil {
+				LogDebug("[Relais] ❌ Échec relais vers %s: %v\n", targetAddr, err)
+			} else {
+				LogDebug("[Relais] ✅ Message relayé vers %s (A -> C -> B)\n", targetAddr)
+			}
+			continue
+		}
+
 		// Type 5 : NatTraversalRequest2 (doit être signé, sinon DROP)
 		if msgType == 5 {
 			// Vérifier que la signature est présente
@@ -316,7 +363,7 @@ func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint3
 
 	// 2. Body
 	// Extensions (32 bits) commence à l'offset 7 sur le réseau
-	binary.BigEndian.PutUint32(buf[7:11], 0)
+	binary.BigEndian.PutUint32(buf[7:11], 1)
 	// Name
 	copy(buf[11:], nameBytes)
 

@@ -2,6 +2,7 @@ package src
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -296,7 +297,35 @@ func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, er
 		go func(target *net.UDPAddr, useServer bool) {
 			defer wg.Done()
 
-			// On appelle le handshake
+			// --- AJOUT EXTENSION RELAIS ---
+			// Si c'est la cible principale (useServer=true), on met toutes les chances de notre côté
+			// en demandant aussi à nos voisins de relayer le message.
+			if useServer {
+				// 1. Récupérer la liste des voisins actifs (Thread-Safe)
+				var activeNeighbors []*net.UDPAddr
+				peerKeepAliveMutex.Lock()
+				for key := range peerKeepAlive {
+					// La clé est "IP:Port"
+					if nAddr, err := net.ResolveUDPAddr("udp", key); err == nil {
+						activeNeighbors = append(activeNeighbors, nAddr)
+					}
+				}
+				peerKeepAliveMutex.Unlock()
+
+				// 2. Envoyer la demande de relais à chaque voisin
+				for _, neighbor := range activeNeighbors {
+					// On ne demande pas au serveur (si présent dans la liste), ni à la cible elle-même
+					if neighbor.String() != ServerUDPAddr && neighbor.String() != target.String() {
+						go func(relay *net.UDPAddr) {
+							// On appelle ta nouvelle fonction (ajoutée en bas de nat.go)
+							_ = requestNatTraversalViaPeer(target, relay)
+						}(neighbor)
+					}
+				}
+			}
+			// ------------------------------
+
+			// On appelle le handshake habituel
 			// Note: on passe 'ctx' qui contient le timeout de cette phase
 			err := handshakeWithParallelNatTraversal(ctx, target, useServer)
 
@@ -324,4 +353,26 @@ func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, er
 	case <-ctx.Done():
 		return nil, fmt.Errorf("timeout de la phase")
 	}
+}
+
+// requestNatTraversalViaPeer demande à un voisin (relayNode) de transmettre notre demande à la cible.
+func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) error {
+	// 1. On génère un ID aléatoire (comme dans sendPacket)
+	randBuf := make([]byte, 4)
+	rand.Read(randBuf)
+	id := binary.BigEndian.Uint32(randBuf)
+
+	// 2. On encode l'adresse de la CIBLE dans le corps du message
+	// Format: [IP (4 ou 16)] [Port (2)]
+	targetIP := target.IP
+	body := make([]byte, len(targetIP)+2)
+	copy(body[:len(targetIP)], targetIP)
+	binary.BigEndian.PutUint16(body[len(targetIP):], uint16(target.Port))
+
+	fmt.Printf("[Relais-Client] Demande d'aide envoyée à %s pour atteindre %s\n", relayNode.String(), target.String())
+
+	// 3. On envoie le Type 4 au voisin.
+	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5).
+	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'.
+	return sendPacket(relayNode, 4, id, body, false)
 }

@@ -11,33 +11,37 @@ import (
 	"time"
 )
 
+func printHelp() {
+	fmt.Println("\n📚  COMMANDES DISPONIBLES :")
+	fmt.Println("  👥  peers            : Voir les pairs connectés au serveur")
+	fmt.Println("  📝  register <nom>   : Créer une identité et s'enregistrer")
+	fmt.Println("  📦  share <dossier>  : Partager un dossier local")
+	fmt.Println("  ⬇️   download <...>   : Télécharger (usage: nom [remote_path] local_path)")
+	fmt.Println("  📂  list             : Voir mes fichiers partagés")
+	fmt.Println("  🔍  ls <nom>         : Voir les fichiers d'un pair")
+	fmt.Println("  🐞  debug            : Mode bavard (ON/OFF)")
+	fmt.Println("  🚪  exit             : Quitter le programme")
+	fmt.Println()
+}
+
 func main() {
 	reader := bufio.NewReader(os.Stdin)
 
 	fmt.Println("Client P2P démarré.")
-	fmt.Println("Commandes disponibles :")
-	fmt.Println("  peers           : Lister les pairs connus du serveur")
-	fmt.Println("  register <nom>  : S'enregistrer (envoie la clé publique)")
-	fmt.Println("  share <dossier> : Indexer et partager un dossier local")
-	fmt.Println("  download <nom> [remote] <dest> : Télécharger (utiliser \"\" pour les espaces)")
-	fmt.Println("  list            : Afficher les fichiers indexés localement")
-	fmt.Println("  ls <nom>        : Lister les fichiers d'un pair distant")
-	fmt.Println("  debug           : Activer/Désactiver le mode debug")
-	fmt.Println("  help            : Afficher cette aide")
-	fmt.Println("  exit            : Quitter")
+	printHelp()
 
 	// Démarrer l'écoute UDP sur un port aléatoire
 	var err error
 	src.UdpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: nil, Port: 0})
 	if err != nil {
-		fmt.Printf("Erreur démarrage UDP: %v\n", err)
+		fmt.Printf("❌ Erreur démarrage UDP: %v\n", err)
 		return
 	}
-	fmt.Printf("Écoute UDP sur %s\n", src.UdpConn.LocalAddr().String())
+	fmt.Printf("📡  Client prêt. Écoute UDP sur %s\n", src.UdpConn.LocalAddr().String())
 	go src.HandleUDP() // Goroutine pour gérer les messages entrants (Hello du serveur)
 
 	for {
-		fmt.Print("> ")
+		fmt.Print("\n💻 P2P-Shell > ")
 		input, err := reader.ReadString('\n')
 		if err != nil {
 			break // Fin de fichier (Ctrl+D)
@@ -55,43 +59,43 @@ func main() {
 		case "peers":
 			peers, err := src.GetPeerList()
 			if err != nil {
-				fmt.Printf("Erreur : %v\n", err)
+				fmt.Printf("⚠️ Erreur : %v\n", err)
 			} else {
-				fmt.Println("Liste des pairs :")
+				fmt.Println("🔄 Liste des pairs :")
 				for _, p := range peers {
 					if p == "" {
 						continue
 					}
-					fmt.Printf("\n--- Pair : %s ---\n", p)
+					fmt.Printf("\n   👤  PAIR : \033[1m%s\033[0m\n", p)
 
 					// Récupérer et afficher la clé publique
 					key, err := src.GetPeerKey(p)
 					if err != nil {
-						fmt.Printf("  Clé      : [Erreur] %v\n", err)
+						fmt.Printf("       🔑 Clé : ❌ (Erreur)\n")
 					} else {
-						fmt.Printf("  Clé      : %x\n", key)
+						fmt.Printf("       🔑 Clé : %x\n", key)
 					}
 
 					// Récupérer et afficher les adresses
 					addrs, err := src.GetPeerAddresses(p)
 					if err != nil {
-						fmt.Printf("  Adresses : [Erreur] %v\n", err)
+						fmt.Printf("       🌍 IP  : ❓ (Inconnu)\n")
 					} else {
-						fmt.Printf("  Adresses : %v\n", addrs)
+						fmt.Printf("       🌍 IP  : %v\n", addrs)
 					}
 				}
 			}
 		case "register":
 			if len(parts) < 2 {
-				fmt.Println("Usage: register <nom>")
+				fmt.Println("❌  Usage: register <nom>")
 				continue
 			}
 			name := strings.Join(parts[1:], " ")
-
+			fmt.Printf("🛠   Génération des clés cryptographiques pour '%s'...\n", name)
 			// 1. Générer la paire de clés ECDSA
 			privateKey, err := src.GeneratePrivateKey()
 			if err != nil {
-				fmt.Printf("Erreur de génération de clé : %v\n", err)
+				fmt.Printf("❌  Erreur de génération : %v\n", err)
 				continue
 			}
 
@@ -99,12 +103,14 @@ func main() {
 			publicKey := privateKey.Public().(*ecdsa.PublicKey)
 			formattedKey := src.EncodePublicKey(publicKey)
 
+			fmt.Printf("📨  Envoi de l'inscription pour '\033[1m%s\033[0m'...\n", name)
+
 			// 3. S'enregistrer auprès du serveur
 			err = src.RegisterKey(name, formattedKey)
 			if err != nil {
-				fmt.Printf("Erreur d'enregistrement : %v\n", err)
+				fmt.Printf("❌  Erreur d'enregistrement : %v\n", err)
 			} else {
-				fmt.Printf("Succès : Clé publique enregistrée pour '%s'.\n", name)
+				fmt.Printf("✅  Succès ! Identité créée.\n")
 
 				// Mise à jour de l'état global pour le handler UDP
 				src.CurrentPrivateKey = privateKey
@@ -113,15 +119,15 @@ func main() {
 				// 4. Envoyer le Hello UDP au serveur pour enregistrer l'IP
 				src.SendHelloToServer(name, privateKey)
 				// 5. Vérification automatique (Test NAT/Box)
-				fmt.Println("Vérification de la visibilité par le serveur (attente 2s)...")
+				fmt.Println("🕵️   Test de visibilité NAT (Attente 2s)...")
 				time.Sleep(2 * time.Second) // Laisser le temps au serveur de répondre Hello et à nous de répondre HelloReply
 
 				addrs, err := src.GetPeerAddresses(name)
 				if err != nil || len(addrs) == 0 {
-					fmt.Println("ÉCHEC : Le serveur ne publie pas votre adresse IP.")
-					fmt.Println("    Cause : Votre Box ou Pare-feu bloque probablement le 'Hello' du serveur.")
+					fmt.Println("⚠️   ATTENTION : Le serveur ne voit pas votre IP.")
+					fmt.Println("     -> Vérifiez votre pare-feu/Box qui bloque probablement le 'Hello' du serveur.")
 				} else {
-					fmt.Printf("SUCCÈS ! Le serveur vous voit avec l'adresse : %v\n", addrs)
+					fmt.Printf("✅  SUCCÈS ! Le serveur vous voit avec l'adresse : %v\n", addrs)
 					fmt.Println("    (Si cette IP est différente de votre IP locale, le NAT traversal fonctionne).")
 				}
 
@@ -157,21 +163,21 @@ func main() {
 			}
 		case "share":
 			if len(parts) < 2 {
-				fmt.Println("Usage: share <chemin_dossier>")
+				fmt.Println("❌  Usage: share <chemin_dossier>")
 				continue
 			}
 			path := strings.Join(parts[1:], " ")
-			fmt.Printf("Indexation de '%s' en cours...\n", path)
+			fmt.Printf("📦  Analyse et indexation de '%s'...\n", path)
 			hash, err := src.IndexDirectory(path)
 			if err != nil {
-				fmt.Printf("Erreur d'indexation : %v\n", err)
+				fmt.Printf("❌  Erreur d'indexation : %v\n", err)
 			} else {
 				src.RootHash = hash
-				fmt.Printf("Succès ! Dossier partagé.\nRoot Hash : %x\n", src.RootHash)
+				fmt.Printf("✅  Succès ! Dossier partagé.\n		🔑 Root Hash : %x\n", src.RootHash)
 			}
 		case "download":
 			if len(parts) < 3 {
-				fmt.Println("Usage: download <nom_pair> [chemin_distant] <destination>")
+				fmt.Println("❌  Usage: download <nom_pair> [chemin_distant] <destination_locale>")
 				continue
 			}
 			peerName := parts[1]
@@ -180,59 +186,53 @@ func main() {
 			if len(parts) == 3 {
 				// Téléchargement complet : download <peer> <dest>
 				localDest = parts[2]
-				fmt.Printf("Téléchargement complet de %s vers %s...\n", peerName, localDest)
+				fmt.Printf("⬇️   Démarrage téléchargement COMPLET de %s vers %s...\n", peerName, localDest)
 				err = src.StartDownload(peerName, "", localDest)
 			} else {
 				// Téléchargement partiel : download <peer> <remote> <dest>
 				remotePath = parts[2]
 				localDest = parts[3]
-				fmt.Printf("Téléchargement de '%s' depuis %s vers %s...\n", remotePath, peerName, localDest)
+				fmt.Printf("⬇️   Démarrage téléchargement FICHIER '%s' de %s vers %s...\n", remotePath, peerName, localDest)
 				err = src.StartDownload(peerName, remotePath, localDest)
 			}
 
 			if err != nil {
-				fmt.Printf("Erreur de téléchargement : %v\n", err)
+				fmt.Printf("❌  Erreur de téléchargement : %v\n", err)
+			} else {
+				fmt.Println("🎉  Téléchargement terminé avec succès.")
 			}
 		case "list":
 			if src.RootHash == nil {
-				fmt.Println("Aucun dossier partagé. Utilisez 'share <dossier>' d'abord.")
+				fmt.Println("⚠️   Aucun dossier partagé. Faites 'share <dossier>' d'abord.")
 				continue
 			}
-			fmt.Println("Contenu du dossier partagé :")
+			fmt.Println("📂  CONTENU PARTAGÉ LOCALEMENT :")
 			src.PrintMerkleTree(src.RootHash, "")
 		case "ls":
 			if len(parts) < 2 {
-				fmt.Println("Usage: ls <nom_pair>")
+				fmt.Println("❌  Usage: ls <nom_pair>")
 				continue
 			}
 			peerName := strings.Join(parts[1:], " ")
-			fmt.Printf("Récupération de la liste des fichiers de %s...\n", peerName)
+			fmt.Printf("📂  Récupération de la liste des fichiers de %s...\n", peerName)
 			err := src.ListRemoteFiles(peerName)
 			if err != nil {
-				fmt.Printf("Erreur : %v\n", err)
+				fmt.Printf("❌  Erreur : %v\n", err)
 			}
 		case "debug":
 			src.DebugMode = !src.DebugMode
 			if src.DebugMode {
-				fmt.Println("Mode debug ACTIVÉ.")
+				fmt.Println("🐞	Mode debug ACTIVÉ.")
 			} else {
-				fmt.Println("Mode debug DÉSACTIVÉ.")
+				fmt.Println("🐞	Mode debug DÉSACTIVÉ.")
 			}
 		case "help":
-			fmt.Println("Commandes disponibles :")
-			fmt.Println("  peers           : Lister les pairs connus du serveur")
-			fmt.Println("  register <nom>  : S'enregistrer (envoie la clé publique)")
-			fmt.Println("  share <dossier> : Indexer et partager un dossier local")
-			fmt.Println("  download <nom> [remote] <dest> : Télécharger un fichier ou dossier")
-			fmt.Println("  list            : Afficher les fichiers indexés localement")
-			fmt.Println("  ls <nom>        : Lister les fichiers d'un pair distant")
-			fmt.Println("  debug           : Activer/Désactiver le mode debug")
-			fmt.Println("  help            : Afficher cette aide")
-			fmt.Println("  exit            : Quitter")
+			printHelp()
 		case "exit", "quit":
+			fmt.Println("👋  Arrêt du client. À bientôt !")
 			return
 		default:
-			fmt.Println("Commande inconnue.")
+			fmt.Println("❓  Commande inconnue. Tapez 'help'.")
 		}
 	}
 }
