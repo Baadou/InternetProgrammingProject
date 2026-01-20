@@ -7,10 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 // downloadBigNodeParallel télécharge les enfants d'un nœud Big en parallèle (Sliding Window + Congestion Control)
@@ -136,43 +134,18 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, f *os.File) erro
 // ListRemoteFiles récupère le root hash et lance l'affichage distant
 // ListRemoteFiles récupère le root hash et lance l'affichage distant
 func ListRemoteFiles(peerName string) error {
-	addrs, err := GetPeerAddresses(peerName)
-	if err != nil || len(addrs) == 0 {
-		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
+	// 1. Vérification stricte de la connexion existante
+	targetAddr := GetActivePeerAddr(peerName)
+	if targetAddr == nil {
+		return fmt.Errorf("vous n'êtes pas connecté à '%s'. Tapez 'connect %s' d'abord", peerName, peerName)
 	}
 
-	var targets []*net.UDPAddr
-	for _, addrStr := range addrs {
-		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
-			targets = append(targets, resolved)
-		}
-	}
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
-	})
+	fmt.Printf("📂  Listing sur connexion existante vers %s (%s)...\n", peerName, targetAddr.String())
 
-	// 1. Connexion
-	targetAddr, err := ConnectToAny(targets)
-	if err != nil {
-		return err
-	}
-
-	// --- STABILISATION ---
-	// On active le keepalive même pour un ls, au cas où ça dure longtemps
-	k := addrKey(targetAddr)
-	EnsurePeerKeepAlive(targetAddr)
-	defer stopPeerKeepAliveByKey(k)
-
-	time.Sleep(500 * time.Millisecond) // Pause anti-race condition
-	// ---------------------
-
-	// 2. Root Hash
+	// 2. Root Hash (Directement via le tunnel existant)
 	rootHash, err := requestData(targetAddr, 2, nil, false)
 	if err != nil {
-		return fmt.Errorf("échec RootRequest: %v", err)
-	}
-	if len(rootHash) != 32 {
-		return fmt.Errorf("RootHash invalide")
+		return fmt.Errorf("pas de réponse (le tunnel est-il mort ?) : %v", err)
 	}
 
 	fmt.Printf("Root Hash: %x\n", rootHash)
@@ -245,54 +218,17 @@ func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) erro
 // StartDownload orchestre le téléchargement depuis un pair
 // StartDownload orchestre le téléchargement depuis un pair
 func StartDownload(peerName, remotePath, destPath string) error {
-	// 1) Récupérer les adresses
-	addrs, err := GetPeerAddresses(peerName)
-	if err != nil || len(addrs) == 0 {
-		return fmt.Errorf("impossible de trouver l'adresse de %s", peerName)
+	// 1. Vérification stricte
+	targetAddr := GetActivePeerAddr(peerName)
+	if targetAddr == nil {
+		return fmt.Errorf("non connecté à '%s'. Utilisez 'connect %s'", peerName, peerName)
 	}
 
-	// Préparation des cibles
-	var targets []*net.UDPAddr
-	for _, addrStr := range addrs {
-		if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
-			targets = append(targets, resolved)
-		}
-	}
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].IP.To4() != nil && targets[j].IP.To4() == nil
-	})
+	fmt.Printf("⬇️   Téléchargement via tunnel actif vers %s...\n", targetAddr.String())
 
-	// --- ÉTAPE 1 : CONNEXION (La Course) ---
-	fmt.Printf("Tentative de connexion à %s (sur %d adresses)...\n", peerName, len(targets))
-	targetAddr, err := ConnectToAny(targets)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("✅ Connexion établie avec %s sur %s\n", peerName, targetAddr.String())
-
-	// --- CORRECTION "RACE CONDITION" ---
-	// 1. On lance le KeepAlive tout de suite pour garder le NAT ouvert
-	k := addrKey(targetAddr)
-	EnsurePeerKeepAlive(targetAddr)
-	defer stopPeerKeepAliveByKey(k)
-
-	// 2. PAUSE DE STABILISATION (Le "Deux Temps")
-	// On laisse 500ms au pair pour finir de traiter le Handshake avant de demander des données.
-	fmt.Println("Stabilisation de la connexion...")
-	time.Sleep(500 * time.Millisecond)
-	// -----------------------------------
-
-	// --- ÉTAPE 2 : TÉLÉCHARGEMENT ---
-
-	// 3) Root hash
+	// 2. On attaque direct (Plus de ConnectToAny ici !)
 	fmt.Println("Demande du Root Hash...")
 	rootHash, err := requestData(targetAddr, 2, nil, false)
-	if err != nil {
-		return fmt.Errorf("échec RootRequest: %v", err)
-	}
-	if len(rootHash) != 32 {
-		return fmt.Errorf("RootHash invalide reçu (taille=%d)", len(rootHash))
-	}
 	fmt.Printf("Root Hash reçu : %x\n", rootHash)
 
 	// 4) Résolution du chemin optionnel

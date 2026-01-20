@@ -20,7 +20,7 @@ func addrKey(a *net.UDPAddr) string {
 	return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port))
 }
 
-func rememberPeerNameForAddr(addr *net.UDPAddr, name string) {
+func RememberPeerNameForAddr(addr *net.UDPAddr, name string) {
 	k := addrKey(addr)
 	if k == "" {
 		return

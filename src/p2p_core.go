@@ -361,7 +361,7 @@ func HandleUDP() {
 			}
 
 			// Signature OK => apprendre l'association
-			rememberPeerNameForAddr(addr, senderName)
+			RememberPeerNameForAddr(addr, senderName)
 
 			// --- AJOUT : Enregistrement du statut Relais ---
 			setRelayStatus(senderName, extensions)
@@ -639,7 +639,7 @@ func verifySignedReplyIfRequired(resp responsePacket) error {
 		}
 
 		// Association apprise: utile pour vérifier RootReply/NoDatum ensuite et pour NAT traversal.
-		rememberPeerNameForAddr(resp.from, senderName)
+		RememberPeerNameForAddr(resp.from, senderName)
 		return nil
 
 	case 131: // RootReply (signé)
@@ -793,4 +793,33 @@ func setRelayStatus(name string, extensions uint32) {
 	// Vérifie si le bit de droite (0) est à 1
 	isRelay := (extensions & 1) == 1
 	peerRelayStatus[name] = isRelay
+}
+
+// GetActivePeerAddr cherche si un pair est déjà connecté et maintenu en vie
+func GetActivePeerAddr(targetName string) *net.UDPAddr {
+	peerKeepAliveMutex.Lock()
+	defer peerKeepAliveMutex.Unlock()
+
+	addrToPeerMutex.RLock()
+	defer addrToPeerMutex.RUnlock()
+
+	// On parcourt les connexions actives (KeepAlive)
+	for addrKey := range peerKeepAlive {
+		// On regarde si cette IP correspond au nom cherché
+		if name, ok := addrToPeerName[addrKey]; ok {
+			if name == targetName {
+				// Trouvé ! On résout l'adresse
+				addr, _ := net.ResolveUDPAddr("udp", addrKey)
+				return addr
+			}
+		}
+	}
+	return nil
+}
+
+// CountActivePeers retourne le nombre de connexions maintenues
+func CountActivePeers() int {
+	peerKeepAliveMutex.Lock()
+	defer peerKeepAliveMutex.Unlock()
+	return len(peerKeepAlive)
 }

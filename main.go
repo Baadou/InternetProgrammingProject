@@ -59,31 +59,32 @@ func main() {
 		case "peers":
 			peers, err := src.GetPeerList()
 			if err != nil {
-				fmt.Printf("⚠️ Erreur : %v\n", err)
+				fmt.Printf("⚠️ Erreur annuaire : %v\n", err)
 			} else {
-				fmt.Println("🔄 Liste des pairs :")
+				fmt.Println("🌍  ANNUAIRE DU RÉSEAU :")
+				fmt.Println("------------------------------------------------")
 				for _, p := range peers {
 					if p == "" {
 						continue
 					}
-					fmt.Printf("\n   👤  PAIR : \033[1m%s\033[0m\n", p)
 
-					// Récupérer et afficher la clé publique
-					key, err := src.GetPeerKey(p)
-					if err != nil {
-						fmt.Printf("       🔑 Clé : ❌ (Erreur)\n")
-					} else {
-						fmt.Printf("       🔑 Clé : %x\n", key)
+					// Vérifier si on est connecté activement
+					activeAddr := src.GetActivePeerAddr(p)
+
+					status := "⚪ (Déconnecté)"
+					if activeAddr != nil {
+						status = fmt.Sprintf("🟢 CONNECTÉ [%s]", activeAddr.String())
+						if src.IsPeerRelay(p) {
+							status += " 🛡️ [RELAIS]"
+						}
+					} else if p == src.CurrentName {
+						status = "👤 (Moi)"
 					}
 
-					// Récupérer et afficher les adresses
-					addrs, err := src.GetPeerAddresses(p)
-					if err != nil {
-						fmt.Printf("       🌍 IP  : ❓ (Inconnu)\n")
-					} else {
-						fmt.Printf("       🌍 IP  : %v\n", addrs)
-					}
+					fmt.Printf(" • %-20s %s\n", p, status)
 				}
+				fmt.Println("------------------------------------------------")
+				fmt.Printf("Total connectés UDP : %d\n", src.CountActivePeers())
 			}
 		case "register":
 			if len(parts) < 2 {
@@ -233,24 +234,49 @@ func main() {
 			return
 		case "connect":
 			if len(parts) < 2 {
-				fmt.Println("❌ Usage: connect <IP:Port>")
+				fmt.Println("❌ Usage: connect <Nom_du_Pair>") // Changement: Nom au lieu d'IP
 				continue
 			}
-			addrStr := parts[1]
-			addr, err := net.ResolveUDPAddr("udp", addrStr)
+			targetName := parts[1]
+
+			// 1. Vérifier si on est déjà connecté
+			if addr := src.GetActivePeerAddr(targetName); addr != nil {
+				fmt.Printf("⚡ Déjà connecté à %s (%s).\n", targetName, addr.String())
+				continue
+			}
+
+			// 2. Récupérer les adresses via le serveur (HTTP)
+			fmt.Printf("🔍 Recherche des adresses de '%s'...\n", targetName)
+			addrs, err := src.GetPeerAddresses(targetName)
+			if err != nil || len(addrs) == 0 {
+				fmt.Printf("❌ Impossible de trouver %s sur le serveur.\n", targetName)
+				continue
+			}
+
+			// Conversion en UDPAddr
+			var targets []*net.UDPAddr
+			for _, addrStr := range addrs {
+				if resolved, err := net.ResolveUDPAddr("udp", addrStr); err == nil {
+					targets = append(targets, resolved)
+				}
+			}
+
+			// 3. Lancer la "Grosse Bertha" (NAT Traversal / Relais)
+			fmt.Printf("🔄 Tentative de connexion (NAT/Relais) vers %s...\n", targetName)
+			finalAddr, err := src.ConnectToAny(targets) // C'est ici que le Type 4 (Relais) est envoyé si besoin
+
 			if err != nil {
-				fmt.Printf("❌ Adresse invalide: %v\n", err)
-				continue
+				fmt.Printf("❌ Échec de la connexion : %v\n", err)
+			} else {
+				// 4. Succès : On verrouille la connexion
+				src.SendHelloToAddr(finalAddr)     // Politesse + échange de clés
+				src.EnsurePeerKeepAlive(finalAddr) // On garde la ligne ouverte !
+
+				// On force l'association Nom <-> IP immédiatement pour que 'ls' marche tout de suite
+				src.RememberPeerNameForAddr(finalAddr, targetName)
+
+				fmt.Printf("✅ CONNECTÉ ! Tunnel établi avec %s [%s]\n", targetName, finalAddr.String())
 			}
-
-			// 1. On envoie un HELLO (pour échanger les clés et les extensions Relais)
-			src.SendHelloToAddr(addr)
-
-			// 2. On lance le KeepAlive pour garder ce pair comme "Voisin Actif"
-			src.EnsurePeerKeepAlive(addr)
-
-			fmt.Printf("✅ Connexion persistante activée vers %s.\n", addr.String())
-			fmt.Println("   (Attendez quelques secondes que le pair réponde 'HelloReply' pour voir s'il est Relais)")
 		default:
 			fmt.Println("❓  Commande inconnue. Tapez 'help'.")
 		}
