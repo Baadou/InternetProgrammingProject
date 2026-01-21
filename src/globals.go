@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"net"
 	"sync"
+	"time"
 )
 
 // URL du serveur central (à adapter selon votre configuration)
@@ -49,6 +50,14 @@ var peerKeepAliveMutex sync.Mutex
 // Associe une adresse UDP "ip:port" à un nom de pair appris via Hello (utile pour vérifier signatures type 5)
 var addrToPeerName = make(map[string]string)
 var addrToPeerMutex sync.RWMutex
+
+// Suivi des réponses (timeout detection)
+var peerLastResponse = make(map[string]time.Time)
+var peerResponseMutex sync.RWMutex
+
+// Pairs manuellement déconnectés (blacklist)
+var disconnectedPeers = make(map[string]bool)
+var disconnectedMutex sync.RWMutex
 
 // --- CONGESTION CONTROL (Extension) ---
 type CongestionControl struct {

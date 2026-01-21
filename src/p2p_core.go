@@ -95,6 +95,16 @@ func HandleUDP() {
 		// --- GESTION DES RÉPONSES (Pour le téléchargement / handshake) ---
 		// Les réponses sont de type >= 128 (Ok=128, HelloReply=130, RootReply=131, Datum=132, NoDatum=133, Error=129).
 		if msgType >= 128 {
+			// Mise à jour du timestamp de dernière réponse (pour timeout detection)
+			if msgType == 128 { // OK response to Ping
+				k := addrKey(addr)
+				if k != "" {
+					peerResponseMutex.Lock()
+					peerLastResponse[k] = time.Now()
+					peerResponseMutex.Unlock()
+				}
+			}
+
 			pendingMutex.Lock()
 			ch, exists := pendingRequests[id]
 			pendingMutex.Unlock()
@@ -146,6 +156,19 @@ func HandleUDP() {
 
 		// Ping = 0 -> Ok = 128 (corps vide)
 		if msgType == 0 && msgLen == 0 {
+			// Vérifier si ce pair a été manuellement déconnecté
+			k := addrKey(addr)
+			if k != "" {
+				disconnectedMutex.RLock()
+				isDisconnected := disconnectedPeers[k]
+				disconnectedMutex.RUnlock()
+
+				if isDisconnected {
+					LogDebug("[Ping] Ignoré de %s (pair déconnecté)\n", addr.String())
+					continue // Ne pas répondre
+				}
+			}
+
 			sendPacket(addr, 128, id, nil, false)
 			continue
 		}
@@ -363,6 +386,8 @@ func HandleUDP() {
 			// Signature OK => apprendre l'association
 			RememberPeerNameForAddr(addr, senderName)
 
+			EnsurePeerKeepAlive(addr)
+
 			// --- AJOUT : Enregistrement du statut Relais ---
 			setRelayStatus(senderName, extensions)
 			LogDebug("[Info] Pair %s : Relais = %v\n", senderName, IsPeerRelay(senderName))
@@ -406,7 +431,7 @@ func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint3
 
 	// 2. Body
 	// Extensions (32 bits) commence à l'offset 7 sur le réseau
-	binary.BigEndian.PutUint32(buf[7:11], 1) //extansions
+	binary.BigEndian.PutUint32(buf[7:11], 0) //extansions
 	// Name
 	copy(buf[11:], nameBytes)
 
@@ -714,6 +739,16 @@ func EnsurePeerKeepAlive(addr *net.UDPAddr) {
 	peerKeepAlive[k] = stop
 	peerKeepAliveMutex.Unlock()
 
+	// Initialiser le timestamp de dernière réponse
+	peerResponseMutex.Lock()
+	peerLastResponse[k] = time.Now()
+	peerResponseMutex.Unlock()
+
+	// Retirer de la blacklist si présent (reconnexion)
+	disconnectedMutex.Lock()
+	delete(disconnectedPeers, k)
+	disconnectedMutex.Unlock()
+
 	// On capture l'adresse à pinger (copie défensive)
 	a := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
 
@@ -721,10 +756,35 @@ func EnsurePeerKeepAlive(addr *net.UDPAddr) {
 		ticker := time.NewTicker(2 * time.Minute) // < 4 min (keep NAT mapping)
 		defer ticker.Stop()
 
+		failedPings := 0
+		const maxFailedPings = 2 // 2 échecs = 4 minutes sans réponse
+
 		for {
 			select {
 			case <-ticker.C:
+				// Vérifier si on a reçu une réponse récemment
+				peerResponseMutex.RLock()
+				lastResp, exists := peerLastResponse[peer]
+				peerResponseMutex.RUnlock()
+
+				if exists && time.Since(lastResp) < 3*time.Minute {
+					// Réponse récente : réinitialiser le compteur
+					failedPings = 0
+				} else {
+					// Pas de réponse récente
+					failedPings++
+					LogDebug("[KeepAlive] %s: pas de réponse (%d/%d)\n", peer, failedPings, maxFailedPings)
+
+					if failedPings >= maxFailedPings {
+						fmt.Printf("⚠️  Connexion perdue avec %s (timeout). Nettoyage...\n", peer)
+						stopPeerKeepAliveByKey(peer)
+						return
+					}
+				}
+
+				// Envoyer le ping
 				sendPingToPeer(target)
+
 			case <-stopCh:
 				return
 			}
@@ -845,6 +905,7 @@ func DisconnectPeer(targetName string) int {
 	// 3. On coupe le KeepAlive pour chaque adresse trouvée
 	count := 0
 	for _, k := range keysToStop {
+		fmt.Printf("🔌 Déconnexion de %s...\n", k)
 		// On vérifie d'abord si une connexion est vraiment active
 		peerKeepAliveMutex.Lock()
 		_, isActive := peerKeepAlive[k]
@@ -854,6 +915,16 @@ func DisconnectPeer(targetName string) int {
 			stopPeerKeepAliveByKey(k) // Cette fonction gère son propre verrouillage
 			count++
 		}
+
+		// Ajouter à la blacklist pour ignorer les pings futurs
+		disconnectedMutex.Lock()
+		disconnectedPeers[k] = true
+		disconnectedMutex.Unlock()
+
+		// Nettoyer le timestamp de réponse
+		peerResponseMutex.Lock()
+		delete(peerLastResponse, k)
+		peerResponseMutex.Unlock()
 	}
 	return count
 }
