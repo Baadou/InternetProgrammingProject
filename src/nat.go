@@ -311,7 +311,9 @@ func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, er
 					}
 				}
 				peerKeepAliveMutex.Unlock()
-
+				if len(activeNeighbors) > 0 {
+					fmt.Printf("[DEBUG] J'ai %d voisins actifs pour relayer.\n", len(activeNeighbors))
+				}
 				// 2. Envoyer la demande de relais à chaque voisin
 				for _, neighbor := range activeNeighbors {
 					// On ne demande pas au serveur (si présent dans la liste), ni à la cible elle-même
@@ -329,7 +331,7 @@ func runRace(candidates []*net.UDPAddr, timeout time.Duration) (*net.UDPAddr, er
 
 			// On appelle le handshake habituel
 			// Note: on passe 'ctx' qui contient le timeout de cette phase
-			err := handshakeWithParallelNatTraversal(ctx, target, useServer)
+			err := handshakeWithParallelNatTraversal(ctx, target, UseServerNAT)
 
 			if err == nil {
 				select {

@@ -59,3 +59,6 @@ type CongestionControl struct {
 
 var ccMap = make(map[string]*CongestionControl)
 var ccMutex sync.Mutex
+
+// Variable pour le test de démonstration
+var UseServerNAT = true

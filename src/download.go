@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // downloadBigNodeParallel télécharge les enfants d'un nœud Big en parallèle (Sliding Window + Congestion Control)
@@ -152,8 +153,8 @@ func ListRemoteFiles(peerName string) error {
 	return fetchAndPrintMerkleTree(targetAddr, rootHash, "")
 }
 
-// fetchAndPrintMerkleTree télécharge un nœud et l'affiche (récursif)
-func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) error {
+// fetchAndPrintMerkleTree télécharge un nœud et l'affiche avec une structure arborescente (Tree-like)
+func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, prefix string) error {
 	data, err := requestData(addr, 3, hash, false)
 	if err != nil {
 		return err
@@ -166,14 +167,15 @@ func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) erro
 	content := data[1:]
 
 	switch nodeType {
-	case 0: // Chunk
-		fmt.Printf("%s[Fichier (Chunk)]\n", indent)
-	case 1: // Directory
-		if len(content) == 0 {
-			fmt.Printf("%s(Dossier vide)\n", indent)
-			return nil
+	case 1: // Directory (Dossier logique)
+		// 1. D'abord, on récupère TOUTES les entrées pour savoir qui est la dernière
+		type NodeEntry struct {
+			name string
+			hash []byte
 		}
-		entrySize := 64
+		var entries []NodeEntry
+
+		entrySize := 64 // 32 bytes Name + 32 bytes Hash
 		for i := 0; i < len(content); i += entrySize {
 			if i+entrySize > len(content) {
 				break
@@ -181,34 +183,78 @@ func fetchAndPrintMerkleTree(addr *net.UDPAddr, hash []byte, indent string) erro
 			nameBytes := content[i : i+32]
 			childHash := content[i+32 : i+64]
 			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			entries = append(entries, NodeEntry{name: name, hash: childHash})
+		}
 
-			fmt.Printf("%s- %s", indent, name)
+		// 2. On itère sur les entrées en dessinant l'arbre
+		for i, entry := range entries {
+			isLast := (i == len(entries)-1) // Est-ce le dernier élément de la liste ?
 
-			// On doit récupérer l'enfant pour savoir si c'est un dossier (Type 1 ou 3)
-			childData, err := requestData(addr, 3, childHash, false)
-			if err == nil && len(childData) > 0 && (childData[0] == 1 || childData[0] == 3) {
-				fmt.Println("/")
-				// Appel récursif (note: on re-télécharge ici pour simplifier la logique, optimisation possible)
-				if err := fetchAndPrintMerkleTree(addr, childHash, indent+"  "); err != nil {
-					fmt.Printf("%s  [Erreur lecture sous-dossier: %v]\n", indent, err)
+			// Déterminer les traits graphiques
+			connector := "├── "
+			childPrefix := "│   "
+			if isLast {
+				connector = "└── "
+				childPrefix = "    "
+			}
+
+			// Analyse de l'enfant (Type, Icone)
+			// Pour cela, on doit faire une petite requête réseau pour avoir le header du fils
+			childData, err := requestData(addr, 3, entry.hash, false)
+
+			typeLabel := ""
+			sizeLabel := ""
+			icon := "❓"
+			isDir := false
+
+			if err == nil && len(childData) > 0 {
+				childType := childData[0]
+				switch childType {
+				case 0: // Chunk (Fichier simple)
+					icon = getIconForName(entry.name, false)
+					sz := int64(len(childData) - 1)
+					// On utilise formatBytes s'il est accessible dans le package src, sinon on formate manuellement
+					sizeLabel = fmt.Sprintf("\033[90m(%s)\033[0m", formatBytes(sz))
+				case 2: // BigFile
+					typeLabel = "\033[36m[BIG]\033[0m"
+					icon = getIconForName(entry.name, false)
+					// Note: On ne calcule pas la taille récursivement ici pour ne pas tuer le réseau
+					sizeLabel = "\033[90m(inconnu)\033[0m"
+				case 1: // Directory
+					icon = getIconForName(entry.name, true)
+					isDir = true
+				case 3: // BigDirectory
+					typeLabel = "\033[35m[BIG-DIR]\033[0m"
+					icon = "🗃️ "
+					isDir = true
 				}
-			} else {
-				fmt.Println("")
+			}
+
+			// Affichage de la ligne courante
+			// prefix : indentation héritée des parents (ex: "│   │   ")
+			// connector : la branche actuelle (ex: "├── ")
+			fmt.Printf("%s%s%s %s %s %s\n", prefix, connector, icon, entry.name, typeLabel, sizeLabel)
+
+			// Récursion
+			if isDir {
+				// On passe le nouveau préfixe aux enfants
+				if err := fetchAndPrintMerkleTree(addr, entry.hash, prefix+childPrefix); err != nil {
+					fmt.Printf("%s  ⚠️ [Erreur lecture sous-dossier]\n", prefix+childPrefix)
+				}
 			}
 		}
-	case 2: // Big
-		fmt.Printf("%s[Fichier (Big)]\n", indent)
-	case 3: // BigDirectory
+
+	case 3: // BigDirectory (Découpage technique)
+		// Pour un BigDirectory, c'est transparent : on continue avec le même préfixe
+		// car visuellement on veut que ça ressemble à une seule longue liste.
 		for i := 0; i < len(content); i += 32 {
 			if i+32 > len(content) {
 				break
 			}
-			if err := fetchAndPrintMerkleTree(addr, content[i:i+32], indent); err != nil {
-				fmt.Printf("%s[Erreur lecture partie dossier: %v]\n", indent, err)
+			if err := fetchAndPrintMerkleTree(addr, content[i:i+32], prefix); err != nil {
+				fmt.Printf("%s❌ [Erreur partie dossier]\n", prefix)
 			}
 		}
-	default:
-		fmt.Printf("%s[Type inconnu: %d]\n", indent, nodeType)
 	}
 	return nil
 }
@@ -242,11 +288,15 @@ func StartDownload(peerName, remotePath, destPath string) error {
 	}
 
 	// 5) Lancer le téléchargement récursif
+	fmt.Println("🚀  Démarrage du transfert de données...")
+	start := time.Now()
+
 	if err := downloadNode(targetAddr, targetHash, destPath); err != nil {
 		return err
 	}
 
-	fmt.Println()
+	duration := time.Since(start)
+	fmt.Printf("\n🎉  Téléchargement terminé en %s !\n", duration.Round(time.Millisecond))
 	return nil
 }
 
@@ -275,6 +325,7 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 		return err
 
 	case 1: // Directory
+		fmt.Printf("📂  Création dossier : %s\n", path)
 		err := os.MkdirAll(path, 0755)
 		if err != nil {
 			return err
@@ -306,6 +357,8 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 		if len(content)%32 != 0 {
 			return fmt.Errorf("nœud Big corrompu")
 		}
+		nbBlocks := len(content) / 32
+		fmt.Printf("📦  Téléchargement gros fichier : %s (%d blocs)...\n", filepath.Base(path), nbBlocks)
 
 		// ON OUVRE LE FICHIER UNE SEULE FOIS ICI
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -316,7 +369,11 @@ func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 		defer f.Close()
 
 		// On lance le téléchargement parallèle en lui passant le fichier ouvert
-		return downloadBigNodeParallel(addr, content, f)
+		if err := downloadBigNodeParallel(addr, content, f); err != nil {
+			return err
+		}
+		fmt.Printf("✅  %s terminé.\n", filepath.Base(path))
+		return nil
 
 	case 3: // BigDirectory (Gros Dossier)
 		if len(content)%32 != 0 {

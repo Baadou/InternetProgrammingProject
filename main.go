@@ -19,6 +19,8 @@ func printHelp() {
 	fmt.Println("  ⬇️   download <...>   : Télécharger (usage: nom [remote_path] local_path)")
 	fmt.Println("  📂  list             : Voir mes fichiers partagés")
 	fmt.Println("  🔍  ls <nom>         : Voir les fichiers d'un pair")
+	fmt.Println("  🔗  connect <nom>    : Établir une connexion P2P avec un pair")
+	fmt.Println("  🔌  disconnect <nom> : Se déconnecter d'un pair (arrête le KeepAlive)")
 	fmt.Println("  🐞  debug            : Mode bavard (ON/OFF)")
 	fmt.Println("  🚪  exit             : Quitter le programme")
 	fmt.Println()
@@ -80,8 +82,15 @@ func main() {
 					} else if p == src.CurrentName {
 						status = "👤 (Moi)"
 					}
-
+					// Récupérer et afficher les adresses
+					addrs, err := src.GetPeerAddresses(p)
+					if err != nil {
+						status += fmt.Sprintf("   🌍 IP  : ❓ (Inconnu)")
+					} else {
+						status += fmt.Sprintf("   🌍 IP  : %v", addrs)
+					}
 					fmt.Printf(" • %-20s %s\n", p, status)
+
 				}
 				fmt.Println("------------------------------------------------")
 				fmt.Printf("Total connectés UDP : %d\n", src.CountActivePeers())
@@ -276,6 +285,31 @@ func main() {
 				src.RememberPeerNameForAddr(finalAddr, targetName)
 
 				fmt.Printf("✅ CONNECTÉ ! Tunnel établi avec %s [%s]\n", targetName, finalAddr.String())
+			}
+		case "nattest":
+			fmt.Println("🔬 Démarrage du test de NAT traversal vers serveur intermédiaire...")
+			src.UseServerNAT = !src.UseServerNAT
+			if src.UseServerNAT {
+				fmt.Println("Serveur par défaut actif pour le NAT traversal.")
+			} else {
+				fmt.Println("Serveur par défaut désactivé pour le NAT traversal.")
+			}
+		case "disconnect":
+			if len(parts) < 2 {
+				fmt.Println("❌ Usage: disconnect <Nom_du_Pair>")
+				continue
+			}
+			targetName := parts[1]
+
+			// Appel de la fonction qu'on vient de créer
+			stoppedCount := src.DisconnectPeer(targetName)
+
+			if stoppedCount > 0 {
+				fmt.Printf("🔌 Déconnexion réussie de %s (%d tunnels fermés).\n", targetName, stoppedCount)
+				// Optionnel : On peut aussi retirer l'association Nom <-> IP pour nettoyer
+				// Mais ce n'est pas obligatoire, le KeepAlive est le plus important.
+			} else {
+				fmt.Printf("⚠️  Aucune connexion active trouvée pour '%s'.\n", targetName)
 			}
 		default:
 			fmt.Println("❓  Commande inconnue. Tapez 'help'.")

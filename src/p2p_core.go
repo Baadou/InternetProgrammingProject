@@ -823,3 +823,37 @@ func CountActivePeers() int {
 	defer peerKeepAliveMutex.Unlock()
 	return len(peerKeepAlive)
 }
+
+// DisconnectPeer arrête le maintien de connexion (KeepAlive) pour un pair donné
+func DisconnectPeer(targetName string) int {
+	var keysToStop []string
+
+	// 1. On cherche les adresses (clés IP:Port) associées à ce nom
+	addrToPeerMutex.RLock()
+	for k, name := range addrToPeerName {
+		if name == targetName {
+			keysToStop = append(keysToStop, k)
+		}
+	}
+	addrToPeerMutex.RUnlock()
+
+	// 2. Si on ne trouve personne, on retourne 0
+	if len(keysToStop) == 0 {
+		return 0
+	}
+
+	// 3. On coupe le KeepAlive pour chaque adresse trouvée
+	count := 0
+	for _, k := range keysToStop {
+		// On vérifie d'abord si une connexion est vraiment active
+		peerKeepAliveMutex.Lock()
+		_, isActive := peerKeepAlive[k]
+		peerKeepAliveMutex.Unlock()
+
+		if isActive {
+			stopPeerKeepAliveByKey(k) // Cette fonction gère son propre verrouillage
+			count++
+		}
+	}
+	return count
+}
