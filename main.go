@@ -85,9 +85,9 @@ func main() {
 					// Récupérer et afficher les adresses
 					addrs, err := src.GetPeerAddresses(p)
 					if err != nil {
-						status += fmt.Sprintf("   🌍 IP  : ❓ (Inconnu)")
+						status += "   🌍 IP  : ❓ (Inconnu)"
 					} else {
-						status += fmt.Sprintf("   🌍 IP  : %v", addrs)
+						status += fmt.Sprintf("   🌍 IP  : [%s]", strings.Join(addrs, "], ["))
 					}
 					fmt.Printf(" • %-20s %s\n", p, status)
 

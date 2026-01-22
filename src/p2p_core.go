@@ -487,7 +487,7 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 	}
 
 	if msgType == 0 { // Ping
-		fmt.Printf(">> Envoi Ping vers %s\n", addr.String())
+		LogDebug(">> Envoi Ping vers %s\n", addr.String())
 	}
 
 	if _, err := UdpConn.WriteToUDP(buf, addr); err != nil {
@@ -545,7 +545,7 @@ func requestData(addr *net.UDPAddr, msgType uint8, body []byte, sign bool) ([]by
 			value := resp.body[32:]
 
 			if body == nil || len(body) != 32 || !bytes.Equal(gotHash, body) {
-				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé")
+				return nil, fmt.Errorf("Datum invalide: hash réponse != hash demandé, %d, %t", len(body), bytes.Equal(gotHash, body))
 			}
 			sum := sha256.Sum256(value)
 			if !bytes.Equal(sum[:], gotHash) {
@@ -783,7 +783,10 @@ func EnsurePeerKeepAlive(addr *net.UDPAddr) {
 				}
 
 				// Envoyer le ping
-				sendPingToPeer(target)
+				// Si c'est le serveur, on laisse main.go gérer le ping pour éviter les doublons
+				if !isServer(target) {
+					sendPingToPeer(target)
+				}
 
 			case <-stopCh:
 				return
@@ -816,7 +819,6 @@ func SendPingToServer() {
 		serverAddr := &net.UDPAddr{IP: ip, Port: port}
 		// Ping = 0, body vide, non signé
 		sendPacket(serverAddr, 0, id, nil, false)
-		LogDebug("[KeepAlive] Ping envoyé au serveur (%s)\n", serverAddr.String())
 	}
 }
 
@@ -927,4 +929,24 @@ func DisconnectPeer(targetName string) int {
 		peerResponseMutex.Unlock()
 	}
 	return count
+}
+
+// isServer vérifie si l'adresse donnée correspond à celle du serveur
+func isServer(addr *net.UDPAddr) bool {
+	host, portStr, err := net.SplitHostPort(ServerUDPAddr)
+	if err != nil {
+		return false
+	}
+	sPort, _ := strconv.Atoi(portStr)
+	if addr.Port != sPort {
+		return false
+	}
+	if ips, err := net.LookupIP(host); err == nil {
+		for _, ip := range ips {
+			if ip.Equal(addr.IP) {
+				return true
+			}
+		}
+	}
+	return false
 }
