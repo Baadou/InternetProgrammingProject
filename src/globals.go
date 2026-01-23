@@ -7,21 +7,21 @@ import (
 	"time"
 )
 
-// URL du serveur central (à adapter selon votre configuration)
+// URL du serveur central et adresse UDP
 const ServerURL = "https://jch.irif.fr:8443"
 const ServerUDPAddr = "jch.irif.fr:8443"
 
-// Variables globales pour gérer l'état et la connexion UDP
+// Session locale: socket UDP courant + identité chargée (clé privée + nom)
 var UdpConn *net.UDPConn
 var CurrentPrivateKey *ecdsa.PrivateKey
 var CurrentName string
 
-// Base de données en mémoire pour le Merkle Tree : Hash (string) -> Data (bytes)
+// Partage de fichiers: stockage Merkle local (hash -> données) + racine publiée
 var database = make(map[string][]byte)
 var dbMutex sync.RWMutex
 var RootHash []byte
 
-// Gestion des requêtes sortantes (pour le téléchargement)
+// Requêtes/réponses UDP en attente (download, root, hello reply, etc.)
 type responsePacket struct {
 	msgType uint8
 	body    []byte
@@ -44,19 +44,18 @@ var DebugMode = false
 var KeepAliveStop chan struct{}
 var KeepAliveMutex sync.Mutex
 
+// Suivi des sessions UDP actives (keepalive périodique par pair)
 var peerKeepAlive = make(map[string]chan struct{})
 var peerKeepAliveMutex sync.Mutex
 
-// Associe une adresse UDP "ip:port" à un nom de pair appris via Hello (utile pour vérifier signatures type 5)
-var addrToPeerName = make(map[string]string)
+// Associations et état de présence par pair
+var addrToPeerName = make(map[string]string) // Association apprise via Hello: "ip:port" -> nom
 var addrToPeerMutex sync.RWMutex
 
-// Suivi des réponses (timeout detection)
-var peerLastResponse = make(map[string]time.Time)
+var peerLastResponse = make(map[string]time.Time) // Dernier message reçu pour détecter expiration
 var peerResponseMutex sync.RWMutex
 
-// Pairs manuellement déconnectés (blacklist)
-var disconnectedPeers = make(map[string]bool)
+var disconnectedPeers = make(map[string]bool) // Blacklist des pairs déconnectés manuellement
 var disconnectedMutex sync.RWMutex
 
 // --- CONGESTION CONTROL (Extension) ---
@@ -68,6 +67,3 @@ type CongestionControl struct {
 
 var ccMap = make(map[string]*CongestionControl)
 var ccMutex sync.Mutex
-
-// Variable pour le test de démonstration
-var UseServerNAT = true

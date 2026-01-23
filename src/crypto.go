@@ -8,8 +8,6 @@ import (
 	"math/big"
 )
 
-// --- FONCTIONS CRYPTO (Annexe A.1) ---
-
 func GeneratePrivateKey() (*ecdsa.PrivateKey, error) {
 	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
@@ -22,9 +20,6 @@ func EncodePublicKey(key *ecdsa.PublicKey) []byte {
 }
 
 func decodePublicKey(data []byte) *ecdsa.PublicKey {
-	if len(data) != 64 {
-		return nil
-	}
 	var x, y big.Int
 	x.SetBytes(data[:32])
 	y.SetBytes(data[32:])
@@ -38,9 +33,6 @@ func decodePublicKey(data []byte) *ecdsa.PublicKey {
 func signMessage(data []byte, key *ecdsa.PrivateKey) ([]byte, error) {
 	hashed := sha256.Sum256(data)
 	r, s, err := ecdsa.Sign(rand.Reader, key, hashed[:])
-	if err != nil {
-		return nil, err
-	}
 	signature := make([]byte, 64)
 	r.FillBytes(signature[:32])
 	s.FillBytes(signature[32:])
@@ -48,9 +40,6 @@ func signMessage(data []byte, key *ecdsa.PrivateKey) ([]byte, error) {
 }
 
 func verifySignature(data []byte, signature []byte, key *ecdsa.PublicKey) bool {
-	if len(signature) != 64 {
-		return false
-	}
 	var r, s big.Int
 	r.SetBytes(signature[:32])
 	s.SetBytes(signature[32:])

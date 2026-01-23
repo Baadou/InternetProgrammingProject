@@ -45,7 +45,7 @@ func parseHelloNameFromBody(body []byte) (string, error) {
 	if len(body) < 4 {
 		return "", fmt.Errorf("Hello/HelloReply body trop court")
 	}
-	// body = Extensions(4) + Name(...)
+	// body = Extensions(4) + Name
 	nameBytes := bytes.TrimRight(body[4:], "\x00")
 	return string(nameBytes), nil
 }
