@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"projet_protocole/src"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -148,16 +149,21 @@ func main() {
 				}
 				src.KeepAliveStop = make(chan struct{})
 				go func(name string, key []byte, priv *ecdsa.PrivateKey, stop <-chan struct{}) {
-					udpTicker := time.NewTicker(2 * time.Minute)   // < 4 min (keep NAT mapping)
-					httpTicker := time.NewTicker(25 * time.Minute) // avant expiration 30 min
-					defer udpTicker.Stop()
+					// Keepalive UDP serveur (géré par EnsurePeerKeepAlive maintenant)
+					host, portStr, _ := net.SplitHostPort(src.ServerUDPAddr)
+					port, _ := strconv.Atoi(portStr)
+					ips, _ := net.LookupIP(host)
+					for _, ip := range ips {
+						serverAddr := &net.UDPAddr{IP: ip, Port: port}
+						src.EnsurePeerKeepAlive(serverAddr)
+					}
+
+					// Keepalive HTTP (rafraîchissement avant expiration)
+					httpTicker := time.NewTicker(25 * time.Minute)
 					defer httpTicker.Stop()
 
 					for {
 						select {
-						case <-udpTicker.C:
-							src.SendPingToServer()
-
 						case <-httpTicker.C:
 							src.LogDebug("[Auto-Refresh] Rafraîchissement de l'enregistrement pour %s...\n", name)
 							_ = src.RegisterKey(name, key)
