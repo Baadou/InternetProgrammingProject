@@ -42,49 +42,167 @@ func splitTargetsByIPVersion(targets []*net.UDPAddr) (v4Targets []*net.UDPAddr, 
 	return
 }
 
-// runDirectPhase lance la phase directe (IPv6+IPv4 en parallèle)
+// runDirectPhase lance la phase directe avec Happy Eyeballs (RFC 8305)
+// IPv6 d'abord, puis IPv4 après 250ms si pas de réponse
 func runDirectPhase(v4Targets, v6Targets []*net.UDPAddr, onlyV4 bool) (*net.UDPAddr, error) {
-	var directCandidates []*net.UDPAddr
-	if !onlyV4 && len(v6Targets) > 0 {
-		directCandidates = append(directCandidates, v6Targets...)
+	if onlyV4 || len(v6Targets) == 0 {
+		// Pas d'IPv6 disponible, lancer directement IPv4
+		if len(v4Targets) == 0 {
+			return nil, fmt.Errorf("pas de candidats pour la phase directe")
+		}
+		fmt.Printf("[Phase 1] Tentative directe (IPv4 uniquement: %d adresses)...\n", len(v4Targets))
+		winner, err := runRaceDirectOnly(v4Targets, 5000*time.Millisecond)
+		if err == nil {
+			fmt.Println("✅ Succès connexion directe !")
+			return winner, nil
+		}
+		fmt.Printf("⚠️  Connexion directe échouée (%v). Passage au NAT traversal...\n", err)
+		return nil, err
 	}
+
+	// Happy Eyeballs: IPv6 prioritaire avec fallback IPv4 après 250ms
+	fmt.Printf("[Phase 1] Happy Eyeballs (%d IPv6, %d IPv4)...\n", len(v6Targets), len(v4Targets))
+
+	winnerCh := make(chan *net.UDPAddr, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5000*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	// 1. Lancer IPv6 immédiatement
+	wg.Add(len(v6Targets))
+	for _, addr := range v6Targets {
+		go func(target *net.UDPAddr) {
+			defer wg.Done()
+			err := handshakeDirectOnly(ctx, target, 4*time.Second)
+			if err == nil {
+				select {
+				case winnerCh <- target:
+				case <-ctx.Done():
+				}
+			}
+		}(addr)
+	}
+	// 2. Attendre 250ms avant de lancer IPv4 (Happy Eyeballs RFC 8305)
 	if len(v4Targets) > 0 {
-		directCandidates = append(directCandidates, v4Targets...)
+		time.AfterFunc(250*time.Millisecond, func() {
+			select {
+			case <-ctx.Done():
+				return // IPv6 a déjà gagné ou timeout global
+			default:
+				wg.Add(len(v4Targets))
+				for _, addr := range v4Targets {
+					go func(target *net.UDPAddr) {
+						defer wg.Done()
+						err := handshakeDirectOnly(ctx, target, 4*time.Second)
+						if err == nil {
+							select {
+							case winnerCh <- target:
+							case <-ctx.Done():
+							}
+						}
+					}(addr)
+				}
+			}
+		})
 	}
-	if len(directCandidates) == 0 {
-		return nil, fmt.Errorf("pas de candidats pour la phase directe")
-	}
-	fmt.Printf("[Phase 1] Tentative directe (%d adresses: %d IPv6, %d IPv4)...\n",
-		len(directCandidates), len(v6Targets), len(v4Targets))
-	winner, err := runRaceDirectOnly(directCandidates, 5000*time.Millisecond)
-	if err == nil {
+
+	// 3. Fermeture propre
+	go func() {
+		wg.Wait()
+		close(winnerCh)
+	}()
+
+	// 4. Premier à répondre gagne
+	select {
+	case winner, ok := <-winnerCh:
+		if !ok {
+			fmt.Printf("⚠️  Connexion directe échouée. Passage au NAT traversal...\n")
+			return nil, fmt.Errorf("tous les candidats directs ont échoué")
+		}
 		fmt.Println("✅ Succès connexion directe !")
 		return winner, nil
+	case <-ctx.Done():
+		fmt.Printf("⚠️  Connexion directe échouée (timeout). Passage au NAT traversal...\n")
+		return nil, fmt.Errorf("timeout de la phase directe")
 	}
-	fmt.Printf("⚠️  Connexion directe échouée (%v). Passage au NAT traversal...\n", err)
-	return nil, err
 }
 
-// runNatPhase lance la phase NAT traversal (IPv6+IPv4 en parallèle)
+// runNatPhase lance la phase NAT traversal avec Happy Eyeballs (RFC 8305)
+// IPv6 d'abord, puis IPv4 après 250ms si pas de réponse
 func runNatPhase(v4Targets, v6Targets []*net.UDPAddr, onlyV4 bool) (*net.UDPAddr, error) {
-	var natCandidates []*net.UDPAddr
-	if !onlyV4 && len(v6Targets) > 0 {
-		natCandidates = append(natCandidates, v6Targets...)
+	if onlyV4 || len(v6Targets) == 0 {
+		// Pas d'IPv6 disponible, lancer directement IPv4
+		if len(v4Targets) == 0 {
+			return nil, fmt.Errorf("pas de candidats pour la phase NAT traversal")
+		}
+		fmt.Printf("[Phase 2] NAT traversal (IPv4 uniquement: %d adresses)...\n", len(v4Targets))
+		winner, err := runRaceWithNatTraversal(v4Targets, 8*time.Second)
+		if err == nil {
+			fmt.Println("✅ Succès via NAT traversal !")
+			return winner, nil
+		}
+		return nil, fmt.Errorf("NAT traversal échoué: %v", err)
 	}
+	// Happy Eyeballs: IPv6 prioritaire avec fallback IPv4 après 250ms
+	fmt.Printf("[Phase 2] NAT traversal Happy Eyeballs (%d IPv6, %d IPv4)...\n", len(v6Targets), len(v4Targets))
+	winnerCh := make(chan *net.UDPAddr, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	// 1. Lancer IPv6 immédiatement
+	wg.Add(len(v6Targets))
+	for _, addr := range v6Targets {
+		go func(target *net.UDPAddr) {
+			defer wg.Done()
+			requestNatRelay(ctx, target)
+			err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
+			if err == nil {
+				select {
+				case winnerCh <- target:
+				case <-ctx.Done():
+				}
+			}
+		}(addr)
+	}
+	// 2. Attendre 250ms avant de lancer IPv4 (Happy Eyeballs RFC 8305)
 	if len(v4Targets) > 0 {
-		natCandidates = append(natCandidates, v4Targets...)
+		time.AfterFunc(250*time.Millisecond, func() {
+			select {
+			case <-ctx.Done():
+				return // IPv6 a déjà gagné ou timeout global
+			default:
+				wg.Add(len(v4Targets))
+				for _, addr := range v4Targets {
+					go func(target *net.UDPAddr) {
+						defer wg.Done()
+						requestNatRelay(ctx, target)
+						err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
+						if err == nil {
+							select {
+							case winnerCh <- target:
+							case <-ctx.Done():
+							}
+						}
+					}(addr)
+				}
+			}
+		})
 	}
-	if len(natCandidates) == 0 {
-		return nil, fmt.Errorf("pas de candidats pour la phase NAT traversal")
-	}
-	fmt.Printf("[Phase 2] NAT traversal (%d adresses: %d IPv6, %d IPv4)...\n",
-		len(natCandidates), len(v6Targets), len(v4Targets))
-	winner, err := runRaceWithNatTraversal(natCandidates, 8*time.Second)
-	if err == nil {
+	// 3. Fermeture propre
+	go func() {
+		wg.Wait()
+		close(winnerCh)
+	}()
+	// 4. Premier à répondre gagne
+	select {
+	case winner, ok := <-winnerCh:
+		if !ok {
+			return nil, fmt.Errorf("tous les candidats avec NAT traversal ont échoué")
+		}
 		fmt.Println("✅ Succès via NAT traversal !")
 		return winner, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("NAT traversal échoué: timeout")
 	}
-	return nil, fmt.Errorf("NAT traversal échoué: %v", err)
 }
 
 // runRaceDirectOnly lance la course SANS NAT traversal (phase 1: handshake direct)
