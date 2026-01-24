@@ -26,6 +26,7 @@ func HandleUDP() {
 	}
 }
 
+// handleIncomingPacket analyse le paquet UDP reçu et appelle le handler approprié
 func handleIncomingPacket(packet []byte, addr *net.UDPAddr) {
 	n := len(packet)
 	LogDebug("[DEBUG] Reçu %d octets de %s\n", n, addr)
@@ -75,6 +76,7 @@ func handleIncomingPacket(packet []byte, addr *net.UDPAddr) {
 	}
 }
 
+// handleUDPResponse traite les paquets de réponse reçus
 func handleUDPResponse(packet []byte, addr *net.UDPAddr, msgType uint8, msgLen uint16, id uint32) {
 	n := len(packet)
 	if msgType == 128 {
@@ -129,6 +131,7 @@ func handleUDPResponse(packet []byte, addr *net.UDPAddr, msgType uint8, msgLen u
 	}
 }
 
+// handlePing traite les paquets Ping reçus
 func handlePing(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	if msgLen != 0 {
 		return
@@ -148,6 +151,7 @@ func handlePing(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	sendPacket(addr, 128, id, nil, false)
 }
 
+// handleRootRequest traite les paquets RootRequest reçus
 func handleRootRequest(addr *net.UDPAddr, id uint32) {
 	if CurrentPrivateKey == nil {
 		fmt.Println("  /! Impossible de répondre : Clé privée manquante (faites 'register').")
@@ -160,6 +164,7 @@ func handleRootRequest(addr *net.UDPAddr, id uint32) {
 	}
 }
 
+// handleDatumRequest traite les paquets DatumRequest reçus
 func handleDatumRequest(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	if msgLen != 32 {
 		return
@@ -179,6 +184,7 @@ func handleDatumRequest(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint
 	sendPacket(addr, 133, id, requestedHash, true)
 }
 
+// handleNatTraversalRequest traite les paquets NatTraversalRequest reçus
 func handleNatTraversalRequest(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	if msgLen < 6 {
 		LogDebug("[Relais] Drop Type 4: trop court\n")
@@ -201,6 +207,7 @@ func handleNatTraversalRequest(packet []byte, addr *net.UDPAddr, id uint32, msgL
 	LogDebug("[Relais] ✅ Message relayé vers %s (A -> C -> B)\n", targetAddr)
 }
 
+// handleNatTraversalRequest2 traite les paquets NatTraversalRequest2 reçus
 func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	n := len(packet)
 	if n < int(7+msgLen+64) {
@@ -244,6 +251,7 @@ func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msg
 	sendPacket(targetAddr, 0, pingId, nil, false)
 }
 
+// handleErrorPacket traite les paquets ErrorPacket reçus
 func handleErrorPacket(packet []byte, msgLen uint16) {
 	n := len(packet)
 	var errMsg string
@@ -255,6 +263,7 @@ func handleErrorPacket(packet []byte, msgLen uint16) {
 	fmt.Printf("/! ERREUR REÇUE DU SERVEUR : %s\n", errMsg)
 }
 
+// handleHello traite les paquets Hello reçus
 func handleHello(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 	n := len(packet)
 	LogDebug("[DEBUG] Type HELLO détecté. Tentative de réponse...\n")

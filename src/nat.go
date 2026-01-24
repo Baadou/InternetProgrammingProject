@@ -127,15 +127,9 @@ func runRaceDirectOnly(candidates []*net.UDPAddr, timeout time.Duration) (*net.U
 func handshakeDirectOnly(parentCtx context.Context, targetAddr *net.UDPAddr, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-	// Tentatives handshake avec délais croissants
-	timeouts := []time.Duration{
-		100 * time.Millisecond,
-		500 * time.Millisecond,
-		1000 * time.Millisecond,
-		2000 * time.Millisecond,
-	}
+	// Tentatives handshake avec délais croissants (expo x2)
 	var lastErr error
-	for _, t := range timeouts {
+	for t := 100 * time.Millisecond; t <= 1600*time.Millisecond; t *= 2 {
 		select {
 		case <-ctx.Done():
 			if parentCtx.Err() != nil {
