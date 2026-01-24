@@ -350,8 +350,8 @@ func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, triggerServe
 	baseDelay := 200 * time.Millisecond
 	maxDelay := 3 * time.Second
 	currentDelay := baseDelay
-	// 1. Si on est le "Master" de la connexion (triggerServer=true), on réveille le serveur
-	if triggerServer {
+	// 1. Si on est le "Master" de la connexion (triggerServer=true) ET serveur activé, on réveille le serveur
+	if triggerServer && UseServerNAT {
 		go func() {
 			_ = requestNatTraversalViaServer(targetAddr)
 		}()
@@ -368,8 +368,8 @@ func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, triggerServe
 		case <-timer.C:
 			// Action : On Ping pour percer le NAT (Tout le monde le fait)
 			sendPingToPeer(targetAddr)
-			// Rappel serveur (Seulement si on est autorisé à le faire)
-			if triggerServer && currentDelay > 500*time.Millisecond {
+			// Rappel serveur (Seulement si on est autorisé à le faire ET serveur activé)
+			if triggerServer && currentDelay > 500*time.Millisecond && UseServerNAT {
 				go func() {
 					_ = requestNatTraversalViaServer(targetAddr)
 				}()

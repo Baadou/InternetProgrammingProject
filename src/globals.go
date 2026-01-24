@@ -40,6 +40,9 @@ var pendingMutex sync.Mutex
 // Mode debug
 var DebugMode = false
 
+// Flag de test: désactiver le serveur central pour tester les relais uniquement
+var UseServerNAT = true
+
 // Gestion du rafraîchissement automatique (Keep-Alive)
 var KeepAliveStop chan struct{}
 var KeepAliveMutex sync.Mutex

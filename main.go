@@ -22,6 +22,7 @@ func printHelp() {
 	fmt.Println("  🔍  ls <nom>         : Voir les fichiers d'un pair")
 	fmt.Println("  🔗  connect <nom>    : Établir une connexion P2P avec un pair")
 	fmt.Println("  🔌  disconnect <nom> : Se déconnecter d'un pair (arrête le KeepAlive)")
+	fmt.Println("  🧪 nattest          : Tester sans serveur (relais uniquement ON/OFF)")
 	fmt.Println("  🐞  debug            : Mode bavard (ON/OFF)")
 	fmt.Println("  🚪  exit             : Quitter le programme")
 	fmt.Println()
@@ -70,8 +71,7 @@ func main() {
 					if p == "" {
 						continue
 					}
-
-					// Vérifier si on est connecté activement
+					// Vérifier avec qui on est connecté
 					activeAddr := src.GetActivePeerAddr(p)
 
 					status := "⚪ (Déconnecté)"
