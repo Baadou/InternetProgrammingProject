@@ -210,7 +210,6 @@ func downloadBigFile(addr *net.UDPAddr, content []byte, path string) error {
 	if len(content)%32 != 0 {
 		return fmt.Errorf("nœud Big corrompu")
 	}
-	fmt.Printf("taille %d", len(content))
 	fmt.Printf("📦  Téléchargement gros fichier : %s ...\n", filepath.Base(path))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {

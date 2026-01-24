@@ -51,6 +51,9 @@ var KeepAliveMutex sync.Mutex
 var peerKeepAlive = make(map[string]chan struct{})
 var peerKeepAliveMutex sync.Mutex
 
+// Extension
+var relai = 1
+
 // Associations et état de présence par pair
 var addrToPeerName = make(map[string]string) // Association apprise via Hello: "ip:port" -> nom
 var addrToPeerMutex sync.RWMutex

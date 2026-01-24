@@ -42,167 +42,49 @@ func splitTargetsByIPVersion(targets []*net.UDPAddr) (v4Targets []*net.UDPAddr, 
 	return
 }
 
-// runDirectPhase lance la phase directe avec Happy Eyeballs (RFC 8305)
-// IPv6 d'abord, puis IPv4 après 250ms si pas de réponse
+// runDirectPhase lance la phase directe (IPv6+IPv4 en parallèle)
 func runDirectPhase(v4Targets, v6Targets []*net.UDPAddr, onlyV4 bool) (*net.UDPAddr, error) {
-	if onlyV4 || len(v6Targets) == 0 {
-		// Pas d'IPv6 disponible, lancer directement IPv4
-		if len(v4Targets) == 0 {
-			return nil, fmt.Errorf("pas de candidats pour la phase directe")
-		}
-		fmt.Printf("[Phase 1] Tentative directe (IPv4 uniquement: %d adresses)...\n", len(v4Targets))
-		winner, err := runRaceDirectOnly(v4Targets, 5000*time.Millisecond)
-		if err == nil {
-			fmt.Println("✅ Succès connexion directe !")
-			return winner, nil
-		}
-		fmt.Printf("⚠️  Connexion directe échouée (%v). Passage au NAT traversal...\n", err)
-		return nil, err
+	var directCandidates []*net.UDPAddr
+	if !onlyV4 && len(v6Targets) > 0 {
+		directCandidates = append(directCandidates, v6Targets...)
 	}
-
-	// Happy Eyeballs: IPv6 prioritaire avec fallback IPv4 après 250ms
-	fmt.Printf("[Phase 1] Happy Eyeballs (%d IPv6, %d IPv4)...\n", len(v6Targets), len(v4Targets))
-
-	winnerCh := make(chan *net.UDPAddr, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 5000*time.Millisecond)
-	defer cancel()
-	var wg sync.WaitGroup
-	// 1. Lancer IPv6 immédiatement
-	wg.Add(len(v6Targets))
-	for _, addr := range v6Targets {
-		go func(target *net.UDPAddr) {
-			defer wg.Done()
-			err := handshakeDirectOnly(ctx, target, 4*time.Second)
-			if err == nil {
-				select {
-				case winnerCh <- target:
-				case <-ctx.Done():
-				}
-			}
-		}(addr)
-	}
-	// 2. Attendre 250ms avant de lancer IPv4 (Happy Eyeballs RFC 8305)
 	if len(v4Targets) > 0 {
-		time.AfterFunc(250*time.Millisecond, func() {
-			select {
-			case <-ctx.Done():
-				return // IPv6 a déjà gagné ou timeout global
-			default:
-				wg.Add(len(v4Targets))
-				for _, addr := range v4Targets {
-					go func(target *net.UDPAddr) {
-						defer wg.Done()
-						err := handshakeDirectOnly(ctx, target, 4*time.Second)
-						if err == nil {
-							select {
-							case winnerCh <- target:
-							case <-ctx.Done():
-							}
-						}
-					}(addr)
-				}
-			}
-		})
+		directCandidates = append(directCandidates, v4Targets...)
 	}
-
-	// 3. Fermeture propre
-	go func() {
-		wg.Wait()
-		close(winnerCh)
-	}()
-
-	// 4. Premier à répondre gagne
-	select {
-	case winner, ok := <-winnerCh:
-		if !ok {
-			fmt.Printf("⚠️  Connexion directe échouée. Passage au NAT traversal...\n")
-			return nil, fmt.Errorf("tous les candidats directs ont échoué")
-		}
+	if len(directCandidates) == 0 {
+		return nil, fmt.Errorf("pas de candidats pour la phase directe")
+	}
+	fmt.Printf("[Phase 1] Tentative directe (%d adresses: %d IPv6, %d IPv4)...\n",
+		len(directCandidates), len(v6Targets), len(v4Targets))
+	winner, err := runRaceDirectOnly(directCandidates, 5000*time.Millisecond)
+	if err == nil {
 		fmt.Println("✅ Succès connexion directe !")
 		return winner, nil
-	case <-ctx.Done():
-		fmt.Printf("⚠️  Connexion directe échouée (timeout). Passage au NAT traversal...\n")
-		return nil, fmt.Errorf("timeout de la phase directe")
 	}
+	fmt.Printf("⚠️  Connexion directe échouée (%v). Passage au NAT traversal...\n", err)
+	return nil, err
 }
 
-// runNatPhase lance la phase NAT traversal avec Happy Eyeballs (RFC 8305)
-// IPv6 d'abord, puis IPv4 après 250ms si pas de réponse
+// runNatPhase lance la phase NAT traversal (IPv6+IPv4 en parallèle)
 func runNatPhase(v4Targets, v6Targets []*net.UDPAddr, onlyV4 bool) (*net.UDPAddr, error) {
-	if onlyV4 || len(v6Targets) == 0 {
-		// Pas d'IPv6 disponible, lancer directement IPv4
-		if len(v4Targets) == 0 {
-			return nil, fmt.Errorf("pas de candidats pour la phase NAT traversal")
-		}
-		fmt.Printf("[Phase 2] NAT traversal (IPv4 uniquement: %d adresses)...\n", len(v4Targets))
-		winner, err := runRaceWithNatTraversal(v4Targets, 8*time.Second)
-		if err == nil {
-			fmt.Println("✅ Succès via NAT traversal !")
-			return winner, nil
-		}
-		return nil, fmt.Errorf("NAT traversal échoué: %v", err)
+	var natCandidates []*net.UDPAddr
+	if !onlyV4 && len(v6Targets) > 0 {
+		natCandidates = append(natCandidates, v6Targets...)
 	}
-	// Happy Eyeballs: IPv6 prioritaire avec fallback IPv4 après 250ms
-	fmt.Printf("[Phase 2] NAT traversal Happy Eyeballs (%d IPv6, %d IPv4)...\n", len(v6Targets), len(v4Targets))
-	winnerCh := make(chan *net.UDPAddr, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	var wg sync.WaitGroup
-	// 1. Lancer IPv6 immédiatement
-	wg.Add(len(v6Targets))
-	for _, addr := range v6Targets {
-		go func(target *net.UDPAddr) {
-			defer wg.Done()
-			requestNatRelay(ctx, target)
-			err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
-			if err == nil {
-				select {
-				case winnerCh <- target:
-				case <-ctx.Done():
-				}
-			}
-		}(addr)
-	}
-	// 2. Attendre 250ms avant de lancer IPv4 (Happy Eyeballs RFC 8305)
 	if len(v4Targets) > 0 {
-		time.AfterFunc(250*time.Millisecond, func() {
-			select {
-			case <-ctx.Done():
-				return // IPv6 a déjà gagné ou timeout global
-			default:
-				wg.Add(len(v4Targets))
-				for _, addr := range v4Targets {
-					go func(target *net.UDPAddr) {
-						defer wg.Done()
-						requestNatRelay(ctx, target)
-						err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
-						if err == nil {
-							select {
-							case winnerCh <- target:
-							case <-ctx.Done():
-							}
-						}
-					}(addr)
-				}
-			}
-		})
+		natCandidates = append(natCandidates, v4Targets...)
 	}
-	// 3. Fermeture propre
-	go func() {
-		wg.Wait()
-		close(winnerCh)
-	}()
-	// 4. Premier à répondre gagne
-	select {
-	case winner, ok := <-winnerCh:
-		if !ok {
-			return nil, fmt.Errorf("tous les candidats avec NAT traversal ont échoué")
-		}
+	if len(natCandidates) == 0 {
+		return nil, fmt.Errorf("pas de candidats pour la phase NAT traversal")
+	}
+	fmt.Printf("[Phase 2] NAT traversal (%d adresses: %d IPv6, %d IPv4)...\n",
+		len(natCandidates), len(v6Targets), len(v4Targets))
+	winner, err := runRaceWithNatTraversal(natCandidates, 8*time.Second)
+	if err == nil {
 		fmt.Println("✅ Succès via NAT traversal !")
 		return winner, nil
-	case <-ctx.Done():
-		return nil, fmt.Errorf("NAT traversal échoué: timeout")
 	}
+	return nil, fmt.Errorf("NAT traversal échoué: %v", err)
 }
 
 // runRaceDirectOnly lance la course SANS NAT traversal (phase 1: handshake direct)
@@ -245,9 +127,9 @@ func runRaceDirectOnly(candidates []*net.UDPAddr, timeout time.Duration) (*net.U
 func handshakeDirectOnly(parentCtx context.Context, targetAddr *net.UDPAddr, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-	// Tentatives handshake avec délais croissants (expo x2)
+	// Tentatives handshake exponentielles
 	var lastErr error
-	for t := 100 * time.Millisecond; t <= 1600*time.Millisecond; t *= 2 {
+	for t := 100 * time.Millisecond; t <= 4000*time.Millisecond; t *= 2 {
 		select {
 		case <-ctx.Done():
 			if parentCtx.Err() != nil {
@@ -265,14 +147,14 @@ func handshakeDirectOnly(parentCtx context.Context, targetAddr *net.UDPAddr, tim
 	return lastErr
 }
 
-// performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable
+// performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable.
 func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error {
 	if CurrentPrivateKey == nil || CurrentName == "" {
 		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
 	}
 	nameBytes := []byte(CurrentName)
 	body := make([]byte, 4+len(nameBytes))
-	binary.BigEndian.PutUint32(body[0:4], 0)
+	binary.BigEndian.PutUint32(body[0:4], uint32(relai))
 	copy(body[4:], nameBytes)
 	_, err := requestDataWithTimeout(addr, 1, body, true, timeout)
 	return err
@@ -288,10 +170,13 @@ func runRaceWithNatTraversal(candidates []*net.UDPAddr, timeout time.Duration) (
 	for _, addr := range candidates {
 		go func(target *net.UDPAddr) {
 			defer wg.Done()
+
 			// Fallback aux relais après 1s (enregistre timer non-bloquant)
 			requestNatRelay(ctx, target)
+
 			// Stratégie NAT: pings + serveur central (via natTraversalPump) + handshakes
 			err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
+
 			if err == nil {
 				select {
 				case winnerCh <- target:
@@ -316,7 +201,7 @@ func runRaceWithNatTraversal(candidates []*net.UDPAddr, timeout time.Duration) (
 	}
 }
 
-// requestNatRelay sollicite les voisins relais après un petit délai
+// requestNatRelay sollicite les voisins relais après un petit délai.
 func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 	time.AfterFunc(1000*time.Millisecond, func() {
 		// Si le contexte est annulé (connexion réussie ailleurs), on abandonne
@@ -359,7 +244,7 @@ func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 	})
 }
 
-// requestNatTraversalViaPeer demande à un voisin (relayNode) de transmettre notre demande à la cible
+// requestNatTraversalViaPeer demande à un voisin (relayNode) de transmettre notre demande à la cible.
 func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) error {
 	// 1. On génère un ID aléatoire (comme dans sendPacket)
 	randBuf := make([]byte, 4)
@@ -372,8 +257,8 @@ func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) err
 	copy(body[:len(targetIP)], targetIP)
 	binary.BigEndian.PutUint16(body[len(targetIP):], uint16(target.Port))
 	// 3. On envoie le Type 4 au voisin.
-	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5)
-	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'
+	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5).
+	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'.
 	return sendPacket(relayNode, 4, id, body, false)
 }
 
@@ -434,7 +319,7 @@ func handshakeWithNatTraversal(parentCtx context.Context, targetAddr *net.UDPAdd
 	defer cancel()
 	// Lance le pump NAT qui envoie pings + demande serveur
 	go natTraversalPump(ctx, targetAddr, true)
-	// Tentatives handshake avec délais exponentiels (x2)
+	// Tentatives handshake exponentielles
 	var lastErr error
 	for t := 100 * time.Millisecond; t <= 4000*time.Millisecond; t *= 2 {
 		select {
@@ -454,10 +339,10 @@ func handshakeWithNatTraversal(parentCtx context.Context, targetAddr *net.UDPAdd
 	return lastErr
 }
 
-// natTraversalPump envoie des pings en boucle
-// triggerServer : Si true, on envoie AUSSI la demande au serveur (Type 4)
+// natTraversalPump envoie des pings en boucle.
+// triggerServer : Si true, on envoie AUSSI la demande au serveur (Type 4).
 //
-//	Si false, on envoie QUE des Pings (Type 0) pour être discret
+//	Si false, on envoie QUE des Pings (Type 0) pour être discret.
 func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, triggerServer bool) {
 	// CONFIGURATION
 	baseDelay := 200 * time.Millisecond
