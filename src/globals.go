@@ -64,7 +64,7 @@ var peerResponseMutex sync.RWMutex
 var disconnectedPeers = make(map[string]bool) // Blacklist des pairs déconnectés manuellement
 var disconnectedMutex sync.RWMutex
 
-// --- CONGESTION CONTROL (Extension) ---
+// control de congestion
 type CongestionControl struct {
 	mu       sync.Mutex
 	cwnd     float64 // Fenêtre de congestion
