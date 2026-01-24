@@ -2,7 +2,10 @@ package src
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 )
 
@@ -49,6 +52,23 @@ func parseHelloNameFromBody(body []byte) (string, error) {
 	// body = Extensions(4) + Name
 	nameBytes := bytes.TrimRight(body[4:], "\x00")
 	return string(nameBytes), nil
+}
+
+func addrKey(a *net.UDPAddr) string {
+	if a == nil || a.IP == nil {
+		return ""
+	}
+	return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port))
+}
+
+func RememberPeerNameForAddr(addr *net.UDPAddr, name string) {
+	k := addrKey(addr)
+	if k == "" {
+		return
+	}
+	addrToPeerMutex.Lock()
+	addrToPeerName[k] = name
+	addrToPeerMutex.Unlock()
 }
 
 // peerNameForAddr récupère le nom du pair associé à une adresse UDP
