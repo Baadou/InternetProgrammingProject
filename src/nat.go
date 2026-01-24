@@ -172,16 +172,16 @@ func runRaceWithNatTraversal(candidates []*net.UDPAddr, timeout time.Duration) (
 	defer cancel()
 	var wg sync.WaitGroup
 	wg.Add(len(candidates))
-		for _, addr := range candidates {
+	for _, addr := range candidates {
 		go func(target *net.UDPAddr) {
 			defer wg.Done()
-			
+
 			// Fallback aux relais après 1s (enregistre timer non-bloquant)
 			requestNatRelay(ctx, target)
-			
+
 			// Stratégie NAT: pings + serveur central (via natTraversalPump) + handshakes
 			err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
-			
+
 			if err == nil {
 				select {
 				case winnerCh <- target:
@@ -228,7 +228,16 @@ func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 			return
 		}
 		// envoie demande Type 4 à chaque voisin relais
-		fmt.Printf("[Relais] Demandes envoyées à %d voisins relais...\n", len(activeNeighbors))
+		var relayCount int
+		for _, neighbor := range activeNeighbors {
+			neighborName, known := peerNameForAddr(neighbor)
+			if known && IsPeerRelay(neighborName) {
+				relayCount++
+			}
+		}
+		if relayCount > 0 {
+			fmt.Printf("🔔 NAT Traversal: demande d'aide envoyée à %d pair(s) relais pour %s\n", relayCount, target.String())
+		}
 		for _, neighbor := range activeNeighbors {
 			neighborName, known := peerNameForAddr(neighbor)
 			if known && IsPeerRelay(neighborName) {
@@ -252,7 +261,6 @@ func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) err
 	body := make([]byte, len(targetIP)+2)
 	copy(body[:len(targetIP)], targetIP)
 	binary.BigEndian.PutUint16(body[len(targetIP):], uint16(target.Port))
-	fmt.Printf("[Relais-Client] Demande d'aide envoyée à %s pour atteindre %s\n", relayNode.String(), target.String())
 	// 3. On envoie le Type 4 au voisin.
 	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5).
 	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'.
@@ -303,6 +311,7 @@ func requestNatTraversalViaServer(target *net.UDPAddr) error {
 	if err != nil {
 		return err
 	}
+	fmt.Printf("🔔 NAT Traversal: demande d'aide envoyée au serveur central pour %s\n", target.String())
 	// Type 4 doit être signé
 	_, err = requestDataWithTimeout(serverAddr, 4, body, true, 3*time.Second)
 	return err

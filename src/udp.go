@@ -42,35 +42,35 @@ func handleIncomingPacket(packet []byte, addr *net.UDPAddr) {
 	LogDebug("[DEBUG] Header analysé : ID=%d, Type=%d, Length=%d\n", id, msgType, msgLen)
 
 	if msgType >= 128 {
-		fmt.Printf("📥 Réponse UDP de type %d reçue de %s\n", msgType, addr)
+		LogDebug("📥 Réponse UDP de type %d reçue de %s\n", msgType, addr)
 		handleUDPResponse(packet, addr, msgType, msgLen, id)
 		return
 	}
 
 	switch msgType {
 	case 0:
-		fmt.Printf("📥 Ping reçu de %s\n", addr)
+		LogDebug("📥 Ping reçu de %s\n", addr)
 		handlePing(packet, addr, id, msgLen)
 	case 1:
-		fmt.Printf("📥 Hello reçu de %s\n", addr)
+		LogDebug("📥 Hello reçu de %s\n", addr)
 		handleHello(packet, addr, id, msgLen)
 	case 2:
-		fmt.Printf("📥 RootRequest reçu de %s\n", addr)
+		LogDebug("📥 RootRequest reçu de %s\n", addr)
 		handleRootRequest(addr, id)
 	case 3:
-		fmt.Printf("📥 DatumRequest reçu de %s\n", addr)
+		LogDebug("📥 DatumRequest reçu de %s\n", addr)
 		handleDatumRequest(packet, addr, id, msgLen)
 	case 4:
-		fmt.Printf("📥 NatTraversalRequest reçu de %s\n", addr)
+		LogDebug("📥 NatTraversalRequest reçu de %s\n", addr)
 		handleNatTraversalRequest(packet, addr, id, msgLen)
 	case 5:
-		fmt.Printf("📥 NatTraversalRequest2 reçu de %s\n", addr)
+		LogDebug("📥 NatTraversalRequest2 reçu de %s\n", addr)
 		handleNatTraversalRequest2(packet, addr, id, msgLen)
 	case 129:
-		fmt.Printf("📥 ErrorPacket reçu de %s\n", addr)
+		LogDebug("📥 ErrorPacket reçu de %s\n", addr)
 		handleErrorPacket(packet, msgLen)
 	default:
-		fmt.Printf("📥 Type inconnu %d reçu de %s, ignoré\n", msgType, addr)
+		LogDebug("📥 Type inconnu %d reçu de %s, ignoré\n", msgType, addr)
 		LogDebug("[DEBUG] Type inconnu %d ignoré\n", msgType)
 	}
 }
@@ -78,7 +78,7 @@ func handleIncomingPacket(packet []byte, addr *net.UDPAddr) {
 func handleUDPResponse(packet []byte, addr *net.UDPAddr, msgType uint8, msgLen uint16, id uint32) {
 	n := len(packet)
 	if msgType == 128 {
-		fmt.Printf("📥 OK reçu de %s\n", addr)
+		LogDebug("📥 OK reçu de %s\n", addr)
 		k := addrKey(addr)
 		if k != "" {
 			peerResponseMutex.Lock()
@@ -115,7 +115,7 @@ func handleUDPResponse(packet []byte, addr *net.UDPAddr, msgType uint8, msgLen u
 	}
 
 	if msgType == 130 && n >= int(7+msgLen) && msgLen >= 4 {
-		fmt.Printf("📥 HelloReply reçu de %s\n", addr)	
+		LogDebug("📥 HelloReply reçu de %s\n", addr)
 		ext := binary.BigEndian.Uint32(packet[7:11])
 		nameBytes := packet[11 : 7+msgLen]
 		name := string(bytes.TrimRight(nameBytes, "\x00"))
@@ -145,7 +145,6 @@ func handlePing(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 			return
 		}
 	}
-
 	sendPacket(addr, 128, id, nil, false)
 }
 
@@ -169,7 +168,6 @@ func handleDatumRequest(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint
 	dbMutex.RLock()
 	data, exists := database[string(requestedHash)]
 	dbMutex.RUnlock()
-
 	if exists {
 		datumBody := make([]byte, 32+len(data))
 		copy(datumBody[:32], requestedHash)
@@ -186,25 +184,20 @@ func handleNatTraversalRequest(packet []byte, addr *net.UDPAddr, id uint32, msgL
 		LogDebug("[Relais] Drop Type 4: trop court\n")
 		return
 	}
-
 	targetIPBytes := packet[7 : 7+msgLen-2]
 	targetPort := binary.BigEndian.Uint16(packet[7+msgLen-2 : 7+msgLen])
 	targetIP := make(net.IP, len(targetIPBytes))
 	copy(targetIP, targetIPBytes)
 	targetAddr := &net.UDPAddr{IP: targetIP, Port: int(targetPort)}
-
 	LogDebug("[Relais] 📡 Demande reçue de %s pour contacter %s\n", addr.String(), targetAddr.String())
-
 	senderIP := addr.IP
 	responseBody := make([]byte, len(senderIP)+2)
 	copy(responseBody[:len(senderIP)], senderIP)
 	binary.BigEndian.PutUint16(responseBody[len(senderIP):], uint16(addr.Port))
-
 	if err := sendPacket(targetAddr, 5, id, responseBody, true); err != nil {
 		LogDebug("[Relais] ❌ Échec relais vers %s: %v\n", targetAddr, err)
 		return
 	}
-
 	LogDebug("[Relais] ✅ Message relayé vers %s (A -> C -> B)\n", targetAddr)
 }
 
@@ -214,23 +207,25 @@ func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msg
 		LogDebug("[NAT] NatTraversalRequest2 drop: pas de signature (n=%d msgLen=%d)\n", n, msgLen)
 		return
 	}
-
 	if msgLen != 6 && msgLen != 18 {
 		LogDebug("[NAT] NatTraversalRequest2 drop: taille body invalide (%d)\n", msgLen)
 		return
 	}
-
 	senderName, ok := peerNameForAddr(addr)
 	if !ok {
 		LogDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
 		return
 	}
-
+	// Afficher quel serveur/relais nous aide
+	actorType := "pair relais"
+	if IsPeerRelay(senderName) {
+		actorType = "serveur central"
+	}
+	fmt.Printf("🔔 NAT Traversal: aide reçue de %s [%s] (%s)\n", senderName, addr.String(), actorType)
 	dataToVerify := make([]byte, 7+msgLen)
 	copy(dataToVerify, packet[:7+msgLen])
 	signature := make([]byte, 64)
 	copy(signature, packet[7+msgLen:7+msgLen+64])
-
 	keyBytes, err := GetPeerKey(senderName)
 	if err != nil {
 		LogDebug("[NAT] NatTraversalRequest2 drop: impossible getPeerKey(%s): %v\n", senderName, err)
@@ -241,17 +236,13 @@ func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msg
 		LogDebug("[NAT] NatTraversalRequest2 drop: signature invalide (sender=%s, addr=%s)\n", senderName, addr.String())
 		return
 	}
-
 	sendPacket(addr, 128, id, nil, false)
-
 	ipLen := int(msgLen) - 2
 	peerIP := make([]byte, ipLen)
 	copy(peerIP, packet[7:7+ipLen])
 	peerPort := binary.BigEndian.Uint16(packet[7+ipLen : 7+int(msgLen)])
 	targetAddr := &net.UDPAddr{IP: net.IP(peerIP), Port: int(peerPort)}
-
 	LogDebug("[NAT] NatTraversalRequest2 OK. Envoi Ping à %s\n", targetAddr)
-
 	randBuf := make([]byte, 4)
 	rand.Read(randBuf)
 	pingId := binary.BigEndian.Uint32(randBuf)
@@ -326,7 +317,7 @@ func handleHello(packet []byte, addr *net.UDPAddr, id uint32, msgLen uint16) {
 		LogDebug("[DEBUG] Erreur envoi HelloReply vers %s: %v\n", addr, err)
 		return
 	}
-	fmt.Printf("📤 HelloReply envoyé à %s\n", senderName)
+	LogDebug("📤 HelloReply envoyé à %s\n", senderName)
 	LogDebug("[DEBUG] HelloReply envoyé à %s\n", addr)
 }
 
@@ -355,9 +346,9 @@ func SendHelloToServer(name string, key *ecdsa.PrivateKey) {
 	for _, ip := range ips {
 		serverAddr := &net.UDPAddr{IP: ip, Port: port}
 		if _, err := UdpConn.WriteToUDP(packet, serverAddr); err != nil {
-			fmt.Printf("❌ Echec envoi Hello vers %s: %v\n", serverAddr, err)
+			LogDebug("❌ Echec envoi Hello vers %s: %v\n", serverAddr, err)
 		} else {
-			fmt.Printf("📤 Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
+			LogDebug("📤 Message Hello UDP envoyé au serveur (%s).\n", serverAddr)
 		}
 	}
 }
@@ -378,9 +369,9 @@ func SendHelloToAddr(addr *net.UDPAddr) {
 	// makeHelloPacket mettra automatiquement les Extensions à 1 si on a modifié le code précédemment
 	packet := makeHelloPacket(1, CurrentName, CurrentPrivateKey, id)
 
-	fmt.Printf("👋 Envoi Hello manuel vers %s...\n", addr.String())
+	LogDebug("👋 Envoi Hello manuel vers %s...\n", addr.String())
 	if _, err := UdpConn.WriteToUDP(packet, addr); err != nil {
-		fmt.Printf("❌ Erreur envoi: %v\n", err)
+		LogDebug("❌ Erreur envoi: %v\n", err)
 	}
 }
 
@@ -405,7 +396,7 @@ func makeHelloPacket(msgType uint8, name string, key *ecdsa.PrivateKey, id uint3
 
 	// 2. Body
 	// Extensions (32 bits) commence à l'offset 7 sur le réseau
-	binary.BigEndian.PutUint32(buf[7:11], 1) //extensions
+	binary.BigEndian.PutUint32(buf[7:11], 1) //extensions relais = 1
 	// Name
 	copy(buf[11:], nameBytes)
 
@@ -441,7 +432,7 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 		copy(buf[7:7+bodyLen], body)
 	}
 
-	// Signature 
+	// Signature
 	if sign {
 		if CurrentPrivateKey == nil {
 			LogDebug("[DEBUG] sendPacket: signature requise mais pas de clé privée\n")
@@ -455,20 +446,20 @@ func sendPacket(addr *net.UDPAddr, msgType uint8, id uint32, body []byte, sign b
 		copy(buf[7+bodyLen:], sig)
 	}
 
-	// Affiche l'envoi même sans debug pour tracer les tentatives
+	// Affiche l'envoi en debug
 	switch msgType {
 	case 0:
-		fmt.Printf("📤 Envoi Ping à %s\n", addr)
+		LogDebug("📤 Envoi Ping à %s\n", addr)
 	case 1:
-		fmt.Printf("📤 Envoi Hello à %s\n", addr)
+		LogDebug("📤 Envoi Hello à %s\n", addr)
 	case 2:
-		fmt.Printf("📤 Envoi RootRequest à %s\n", addr)
+		LogDebug("📤 Envoi RootRequest à %s\n", addr)
 	case 3:
-		fmt.Printf("📤 Envoi DatumRequest à %s\n", addr)
+		LogDebug("📤 Envoi DatumRequest à %s\n", addr)
 	case 4:
-		fmt.Printf("📤 Envoi NatTraversalRequest à %s\n", addr)
+		LogDebug("📤 Envoi NatTraversalRequest à %s\n", addr)
 	case 5:
-		fmt.Printf("📤 Envoi NatTraversalRequest2 à %s\n", addr)
+		LogDebug("📤 Envoi NatTraversalRequest2 à %s\n", addr)
 	}
 
 	if _, err := UdpConn.WriteToUDP(buf, addr); err != nil {
@@ -563,9 +554,80 @@ func expectedReplyOK(reqType, respType uint8) bool {
 	}
 }
 
+func verifySignedReplyIfRequired(resp responsePacket) error {
+	// Le sujet impose la signature pour HelloReply(130), RootReply(131), NoDatum(133). [project.pdf]
+	switch resp.msgType {
+	case 130: // HelloReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("HelloReply non signé (invalide)")
+		}
+		senderName, err := parseHelloNameFromBody(resp.body)
+		if err != nil {
+			return fmt.Errorf("HelloReply invalide: %v", err)
+		}
+
+		keyBytes, err := GetPeerKey(senderName)
+		if err != nil {
+			return fmt.Errorf("HelloReply: impossible de récupérer la clé de %s: %v", senderName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("HelloReply: clé publique invalide pour %s", senderName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("HelloReply: signature invalide (sender=%s)", senderName)
+		}
+		// Association apprise: utile pour vérifier RootReply/NoDatum ensuite et pour NAT traversal.
+		RememberPeerNameForAddr(resp.from, senderName)
+		return nil
+	case 131: // RootReply (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("RootReply non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("RootReply: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := GetPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("RootReply: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("RootReply: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("RootReply: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+	case 133: // NoDatum (signé)
+		if !resp.signed || len(resp.signature) != 64 {
+			return fmt.Errorf("NoDatum non signé (invalide)")
+		}
+		peerName, ok := peerNameForAddr(resp.from)
+		if !ok {
+			return fmt.Errorf("NoDatum: peer inconnu pour %s (pas d'association)", resp.from.String())
+		}
+		keyBytes, err := GetPeerKey(peerName)
+		if err != nil {
+			return fmt.Errorf("NoDatum: impossible de récupérer la clé de %s: %v", peerName, err)
+		}
+		pubKey := decodePublicKey(keyBytes)
+		if pubKey == nil {
+			return fmt.Errorf("NoDatum: clé publique invalide pour %s", peerName)
+		}
+		if !verifySignature(resp.signedData, resp.signature, pubKey) {
+			return fmt.Errorf("NoDatum: signature invalide (peer=%s)", peerName)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 const (
-    pingInterval   = 2 * time.Minute
-    assocExpiryMin = 5 * time.Minute
+	pingInterval   = 1 * time.Minute
+	assocExpiryMin = 5 * time.Minute
 )
 
 func sendPingToPeer(addr *net.UDPAddr) {
@@ -664,7 +726,9 @@ func setRelayStatus(name string, extensions uint32) {
 	defer relayMutex.Unlock()
 	// Vérifie si le bit de droite (0) est à 1
 	isRelay := (extensions & 1) == 1
-	if isRelay {
+	// N'afficher que si le statut change (évite les doublons IPv4/IPv6)
+	previousStatus, existed := peerRelayStatus[name]
+	if isRelay && (!existed || !previousStatus) {
 		fmt.Printf("🔄 Le pair %s est un relais.\n", name)
 	}
 	peerRelayStatus[name] = isRelay

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 )
+
 //ls
 
 // ListRemoteFiles récupère le root hash et lance l'affichage distant
@@ -139,7 +140,6 @@ func findEntryInDir(addr *net.UDPAddr, hash []byte, name string) ([]byte, bool, 
 	return nil, false, nil
 }
 
-
 // downloadNode télécharge un nœud (Datum), agit en fonction de son type
 func downloadNode(addr *net.UDPAddr, hash []byte, path string) error {
 	data, err := requestData(addr, 3, hash, false)
@@ -210,8 +210,8 @@ func downloadBigFile(addr *net.UDPAddr, content []byte, path string) error {
 	if len(content)%32 != 0 {
 		return fmt.Errorf("nœud Big corrompu")
 	}
-	nbBlocks := len(content) / 32
-	fmt.Printf("📦  Téléchargement gros fichier : %s (%d blocs)...\n", filepath.Base(path), nbBlocks)
+	fmt.Printf("taille %d", len(content))
+	fmt.Printf("📦  Téléchargement gros fichier : %s ...\n", filepath.Base(path))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
@@ -229,10 +229,55 @@ func downloadBigDirectory(addr *net.UDPAddr, content []byte, path string) error 
 	if len(content)%32 != 0 {
 		return fmt.Errorf("nœud BigDirectory corrompu")
 	}
+
+	// Créer le dossier une seule fois
+	fmt.Printf("📂  Création dossier : %s\n", path)
+	err := os.MkdirAll(path, 0755)
+	if err != nil {
+		return err
+	}
+
+	// Un BigDirectory contient des références vers des blocs Directory (Type 1)
+	// Chaque bloc contient des entrées (name + hash) du même répertoire
 	for i := 0; i < len(content); i += 32 {
 		childHash := content[i : i+32]
-		if err := downloadNode(addr, childHash, path); err != nil {
+		// Récupérer le bloc Directory
+		data, err := requestData(addr, 3, childHash, false)
+		if err != nil {
 			return err
+		}
+		if len(data) == 0 {
+			continue
+		}
+
+		nodeType := data[0]
+		blockContent := data[1:]
+
+		// Ce doit être un Directory (Type 1)
+		if nodeType != 1 {
+			return fmt.Errorf("BigDirectory contient un nœud de type %d (attendu: 1)", nodeType)
+		}
+
+		// Traiter les entrées du bloc Directory
+		entrySize := 64
+		for j := 0; j < len(blockContent); j += entrySize {
+			if j+entrySize > len(blockContent) {
+				break
+			}
+			nameBytes := blockContent[j : j+32]
+			entryHash := blockContent[j+32 : j+64]
+
+			name := string(bytes.TrimRight(nameBytes, "\x00"))
+			name = filepath.Base(name)
+
+			if name == "" || name == "." {
+				continue
+			}
+
+			childPath := filepath.Join(path, name)
+			if err := downloadNode(addr, entryHash, childPath); err != nil {
+				fmt.Printf("Erreur téléchargement %s: %v\n", name, err)
+			}
 		}
 	}
 	return nil
@@ -247,11 +292,6 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, f *os.File) erro
 		childHashes = append(childHashes, content[i:i+32])
 	}
 	total := len(childHashes)
-	type result struct {
-		idx  int
-		data []byte
-		err  error
-	}
 	// Canal pour recevoir les résultats
 	resCh := make(chan result, total)
 	// Gestion de la fenêtre glissante
@@ -269,7 +309,7 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, f *os.File) erro
 				winSize = 1
 			}
 			for inflight >= winSize { // Attendre si la fenêtre est pleine
-				cond.Wait() 	// bloque jusqu'à ce qu'une requête se termine
+				cond.Wait() // bloque jusqu'à ce qu'une requête se termine
 				cc.mu.Lock()
 				winSize = int(cc.cwnd)
 				cc.mu.Unlock()
@@ -289,6 +329,14 @@ func downloadBigNodeParallel(addr *net.UDPAddr, content []byte, f *os.File) erro
 	// Boucle "Receiver" : traiter les résultats au fur et à mesure
 	return processDownloadResults(resCh, total, addr, f)
 }
+
+// result est utilisé pour transmettre les résultats de téléchargement de chunks
+type result struct {
+	idx  int
+	data []byte
+	err  error
+}
+
 // requestAndUpdateCongestion envoie une requête et ajuste la fenêtre de congestion selon le résultat
 func requestAndUpdateCongestion(addr *net.UDPAddr, hash []byte, idx int, cc *CongestionControl, cond *sync.Cond, inflight *int, resCh chan result) {
 	data, err := requestData(addr, 3, hash, false)
@@ -302,7 +350,7 @@ func requestAndUpdateCongestion(addr *net.UDPAddr, hash []byte, idx int, cc *Con
 		}
 	} else {
 		cc.ssthresh = math.Max(cc.cwnd/2.0, 1.0) // réduire le seuil
-		cc.cwnd = 1.0 // reset à Slow Start
+		cc.cwnd = 1.0                            // reset à Slow Start
 	}
 	cc.mu.Unlock()
 	cond.L.Lock()
@@ -322,7 +370,7 @@ func processDownloadResults(resCh chan result, total int, addr *net.UDPAddr, f *
 			return res.err
 		}
 		buffer[res.idx] = res.data
-		// Traiter tout ce qui est consécutif 
+		// Traiter tout ce qui est consécutif
 		for {
 			data, ok := buffer[nextToProcess]
 			if !ok { // il manque encore des chunks

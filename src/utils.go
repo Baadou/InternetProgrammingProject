@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-// --- FONCTIONS AUXILIAIRES ---
-
 // logDebug affiche un message seulement si le mode debug est activé
 func LogDebug(format string, v ...interface{}) {
 	if DebugMode {

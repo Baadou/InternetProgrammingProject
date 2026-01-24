@@ -86,14 +86,19 @@ func main() {
 					// Récupérer et afficher les adresses
 					addrs, err := src.GetPeerAddresses(p)
 					if err != nil {
-						status += "   🌍 IP  : ❓ (Inconnu)"
+						status += "\n   🌍 IP  : ❓ (Inconnu)"
 					} else {
-						status += fmt.Sprintf("   🌍 IP  : [%s]", strings.Join(addrs, "], ["))
+						status += fmt.Sprintf("\n   🌍 IP  : [%s]", strings.Join(addrs, "], ["))
 					}
+					// keys, err := src.GetPeerKey(p)
+					// if err != nil {
+					// 	status += "\n   🔑 Clés : ❓ (Inconnu)"
+					// } else {
+					// 	status += fmt.Sprintf("\n   🔑 Clés : %x", keys)
+					// }
+					status += "\n----------------------------------------------"
 					fmt.Printf(" • %-20s %s\n", p, status)
-
 				}
-				fmt.Println("------------------------------------------------")
 				fmt.Printf("Total connectés UDP : %d\n", src.CountActivePeers())
 			}
 		case "register":
@@ -254,6 +259,12 @@ func main() {
 			}
 			targetName := parts[1]
 
+			// 0. Vérifier qu'on est enregistré
+			if src.CurrentName == "" || src.CurrentPrivateKey == nil {
+				fmt.Println("❌ Vous devez d'abord vous enregistrer avec 'register <nom>'")
+				continue
+			}
+
 			// 1. Vérifier si on est déjà connecté
 			if addr := src.GetActivePeerAddr(targetName); addr != nil {
 				fmt.Printf("⚡ Déjà connecté à %s (%s).\n", targetName, addr.String())
@@ -284,7 +295,7 @@ func main() {
 				fmt.Printf("❌ Échec de la connexion : %v\n", err)
 			} else {
 				// 4. Succès : On verrouille la connexion
-				src.SendHelloToAddr(finalAddr)     // Politesse + échange de clés
+				// Le handshake Hello/HelloReply a déjà été fait par ConnectToAny
 				src.EnsurePeerKeepAlive(finalAddr) // On garde la ligne ouverte !
 
 				// On force l'association Nom <-> IP immédiatement pour que 'ls' marche tout de suite

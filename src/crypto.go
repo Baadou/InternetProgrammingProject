@@ -33,6 +33,9 @@ func decodePublicKey(data []byte) *ecdsa.PublicKey {
 func signMessage(data []byte, key *ecdsa.PrivateKey) ([]byte, error) {
 	hashed := sha256.Sum256(data)
 	r, s, err := ecdsa.Sign(rand.Reader, key, hashed[:])
+	if err != nil {
+		return nil, err
+	}
 	signature := make([]byte, 64)
 	r.FillBytes(signature[:32])
 	s.FillBytes(signature[32:])
