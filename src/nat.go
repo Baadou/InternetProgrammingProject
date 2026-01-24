@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -228,15 +229,15 @@ func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 			return
 		}
 		// envoie demande Type 4 à chaque voisin relais
-		var relayCount int
+		var relayAddrs []string
 		for _, neighbor := range activeNeighbors {
 			neighborName, known := peerNameForAddr(neighbor)
 			if known && IsPeerRelay(neighborName) {
-				relayCount++
+				relayAddrs = append(relayAddrs, neighbor.String())
 			}
 		}
-		if relayCount > 0 {
-			fmt.Printf("🔔 NAT Traversal: demande d'aide envoyée à %d pair(s) relais pour %s\n", relayCount, target.String())
+		if len(relayAddrs) > 0 {
+			fmt.Printf("🔔 NAT Traversal: demande d'aide envoyée à %d pair(s) relais [%s] pour %s\n", len(relayAddrs), strings.Join(relayAddrs, ", "), target.String())
 		}
 		for _, neighbor := range activeNeighbors {
 			neighborName, known := peerNameForAddr(neighbor)

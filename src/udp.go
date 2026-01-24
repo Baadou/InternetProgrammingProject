@@ -216,12 +216,7 @@ func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msg
 		LogDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
 		return
 	}
-	// Afficher quel serveur/relais nous aide
-	actorType := "pair relais"
-	if IsPeerRelay(senderName) {
-		actorType = "serveur central"
-	}
-	fmt.Printf("🔔 NAT Traversal: aide reçue de %s [%s] (%s)\n", senderName, addr.String(), actorType)
+	fmt.Printf("🔔 NAT Traversal: aide reçue de %s [%s]\n", senderName, addr.String())
 	dataToVerify := make([]byte, 7+msgLen)
 	copy(dataToVerify, packet[:7+msgLen])
 	signature := make([]byte, 64)
@@ -626,7 +621,7 @@ func verifySignedReplyIfRequired(resp responsePacket) error {
 }
 
 const (
-	pingInterval   = 1 * time.Minute
+	pingInterval   = 30 * time.Second
 	assocExpiryMin = 5 * time.Minute
 )
 
