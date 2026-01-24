@@ -151,7 +151,6 @@ func buildMerkleTree(hashes [][]byte, nodeType byte) ([]byte, error) {
 	return buildMerkleTree(nextLevelHashes, nodeType)
 }
 
-
 // nodeFetcher définit la signature pour récupérer un nœud à partir de son hash
 type nodeFetcher func([]byte) ([]byte, error)
 
@@ -171,10 +170,11 @@ func fetchLocalNode(hash []byte) ([]byte, error) {
 	return data, nil
 }
 
-// renderMerkleTree affiche un arbre Merkle en utilisant une fonction de fetch (locale ou distante).
+// renderMerkleTree affiche un arbre Merkle en utilisant une fonction de fetch (locale ou distante)
 // fetch : fonction injectée qui récupère un nœud , pour mutualiser list/ls
 // computeSize : quand true, on calcule la taille exacte des fichiers Big (OK en local) ; quand false, on évite
-//   côté pair distant et on affiche “(inconnu)” à la place
+//
+//	côté pair distant et on affiche “(inconnu)” à la place
 func renderMerkleTree(hash []byte, prefix string, fetch nodeFetcher, computeSize bool) error {
 	data, err := fetch(hash)
 	if err != nil {
@@ -256,8 +256,8 @@ func renderBigDirectory(prefix string, content []byte, fetch nodeFetcher, comput
 	return nil
 }
 
-// parseDirectoryEntries lit les entrées brutes d'un nœud Directory et les convertit en structure dirEntry.
-// Chaque entrée = 32 bytes (nom) + 32 bytes (hash du nœud enfant).
+// parseDirectoryEntries lit les entrées brutes d'un nœud Directory et les convertit en structure dirEntry
+// Chaque entrée = 32 bytes (nom) + 32 bytes (hash du nœud enfant)
 func parseDirectoryEntries(content []byte) []dirEntry {
 	entrySize := 64
 	var entries []dirEntry

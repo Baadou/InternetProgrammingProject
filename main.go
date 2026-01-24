@@ -287,7 +287,7 @@ func main() {
 				}
 			}
 
-			// 3. Lancer la "Grosse Bertha" (NAT Traversal / Relais)
+			// 3. Tentative de connexion (directe, NAT, relais)
 			fmt.Printf("🔄 Tentative de connexion (NAT/Relais) vers %s...\n", targetName)
 			finalAddr, err := src.ConnectToAny(targets) // C'est ici que le Type 4 (Relais) est envoyé si besoin
 

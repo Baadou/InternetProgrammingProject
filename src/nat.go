@@ -265,7 +265,7 @@ func handshakeDirectOnly(parentCtx context.Context, targetAddr *net.UDPAddr, tim
 	return lastErr
 }
 
-// performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable.
+// performHandshakeWithTimeout: handshake Hello/HelloReply avec timeout paramétrable
 func performHandshakeWithTimeout(addr *net.UDPAddr, timeout time.Duration) error {
 	if CurrentPrivateKey == nil || CurrentName == "" {
 		return fmt.Errorf("vous devez d'abord vous enregistrer (commande 'register')")
@@ -288,13 +288,10 @@ func runRaceWithNatTraversal(candidates []*net.UDPAddr, timeout time.Duration) (
 	for _, addr := range candidates {
 		go func(target *net.UDPAddr) {
 			defer wg.Done()
-
 			// Fallback aux relais après 1s (enregistre timer non-bloquant)
 			requestNatRelay(ctx, target)
-
 			// Stratégie NAT: pings + serveur central (via natTraversalPump) + handshakes
 			err := handshakeWithNatTraversal(ctx, target, 8*time.Second)
-
 			if err == nil {
 				select {
 				case winnerCh <- target:
@@ -319,7 +316,7 @@ func runRaceWithNatTraversal(candidates []*net.UDPAddr, timeout time.Duration) (
 	}
 }
 
-// requestNatRelay sollicite les voisins relais après un petit délai.
+// requestNatRelay sollicite les voisins relais après un petit délai
 func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 	time.AfterFunc(1000*time.Millisecond, func() {
 		// Si le contexte est annulé (connexion réussie ailleurs), on abandonne
@@ -362,7 +359,7 @@ func requestNatRelay(ctx context.Context, target *net.UDPAddr) {
 	})
 }
 
-// requestNatTraversalViaPeer demande à un voisin (relayNode) de transmettre notre demande à la cible.
+// requestNatTraversalViaPeer demande à un voisin (relayNode) de transmettre notre demande à la cible
 func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) error {
 	// 1. On génère un ID aléatoire (comme dans sendPacket)
 	randBuf := make([]byte, 4)
@@ -375,8 +372,8 @@ func requestNatTraversalViaPeer(target *net.UDPAddr, relayNode *net.UDPAddr) err
 	copy(body[:len(targetIP)], targetIP)
 	binary.BigEndian.PutUint16(body[len(targetIP):], uint16(target.Port))
 	// 3. On envoie le Type 4 au voisin.
-	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5).
-	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'.
+	// Pas besoin de signature pour la requête (Type 4), mais le relais signera la réponse (Type 5)
+	// On utilise 'sendPacket' qui est accessible car on est dans le même package 'src'
 	return sendPacket(relayNode, 4, id, body, false)
 }
 
@@ -457,10 +454,10 @@ func handshakeWithNatTraversal(parentCtx context.Context, targetAddr *net.UDPAdd
 	return lastErr
 }
 
-// natTraversalPump envoie des pings en boucle.
-// triggerServer : Si true, on envoie AUSSI la demande au serveur (Type 4).
+// natTraversalPump envoie des pings en boucle
+// triggerServer : Si true, on envoie AUSSI la demande au serveur (Type 4)
 //
-//	Si false, on envoie QUE des Pings (Type 0) pour être discret.
+//	Si false, on envoie QUE des Pings (Type 0) pour être discret
 func natTraversalPump(ctx context.Context, targetAddr *net.UDPAddr, triggerServer bool) {
 	// CONFIGURATION
 	baseDelay := 200 * time.Millisecond
