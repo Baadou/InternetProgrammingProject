@@ -223,7 +223,6 @@ func handleNatTraversalRequest2(packet []byte, addr *net.UDPAddr, id uint32, msg
 		LogDebug("[NAT] NatTraversalRequest2 drop: sender inconnu pour %s\n", addr.String())
 		return
 	}
-	// Afficher quel serveur/relais nous aide
 	IsPeerRelay(senderName)
 	fmt.Printf("🔔 NAT Traversal: aide reçue de %s [%s]\n", senderName, addr.String())
 	dataToVerify := make([]byte, 7+msgLen)
