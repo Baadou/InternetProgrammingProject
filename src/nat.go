@@ -437,15 +437,9 @@ func handshakeWithNatTraversal(parentCtx context.Context, targetAddr *net.UDPAdd
 	defer cancel()
 	// Lance le pump NAT qui envoie pings + demande serveur
 	go natTraversalPump(ctx, targetAddr, true)
-	// Tentatives handshake (direct) : courtes et progressives
-	timeouts := []time.Duration{
-		100 * time.Millisecond,
-		1000 * time.Millisecond,
-		2000 * time.Millisecond,
-		4000 * time.Millisecond,
-	}
+	// Tentatives handshake avec délais exponentiels (x2)
 	var lastErr error
-	for _, t := range timeouts {
+	for t := 100 * time.Millisecond; t <= 4000*time.Millisecond; t *= 2 {
 		select {
 		case <-ctx.Done():
 			if parentCtx.Err() != nil {
